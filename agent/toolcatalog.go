@@ -60,7 +60,10 @@ func builtinToolsByAgent() map[string][]einotool.BaseTool {
 	ts := NewToolSet(nil, "")
 	return map[string][]einotool.BaseTool{
 		"mainagent": ts.MainAgentTools(),
-		"planner":   ts.PlannerTools(),
+		// cancel_intent 不在 PlannerTools()(tools.go)里——它是 planner 装配层
+	// (capFrontierTools)追加的工具;seed 这里补上,DB 绑定才覆盖 planner,
+	// 运行时 ToolResolve 才不会把它从 planner 的工具列表里丢掉。
+	"planner":   append(ts.PlannerTools(), ts.cancelIntentTool()),
 		"worker":    ts.WorkerTools(),
 		"goals":     {ts.setGoals(), ts.setConstraints()},
 		"auto":      {ts.addFinding(), ts.insertAssets(), ts.addCompanyScope(), ts.listAssets(), ts.listCompanies()},

@@ -312,7 +312,9 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	builtins, rc, closeBuiltin := buildBuiltinTools(ctx, taskDir, cmdOutDir(taskDir), p.proxyAddr, p.proxyCACert, p.webSearch, "TaskList")
 	defer closeBuiltin()
 
-	base := append(tsx.DropCoverageTools(tsx.PlannerTools()), builtins...)
+	// capFrontierTools:add_intent 包 frontier 硬上限(≥MaxOpenIntents open 拒派),
+	// 并追加 cancel_intent(给 planner 自己消化积压的手段)。
+	base := append(tsx.capFrontierTools(tsx.DropCoverageTools(tsx.PlannerTools())), builtins...)
 	expID := explorationID(ts)
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: expID})
 	tools, def, cleanup := AugmentTools(ctx, "planner", base)

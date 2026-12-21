@@ -488,11 +488,26 @@ func (t *ToolSet) graphOverviewData(ctx context.Context) map[string]any {
 			m["from_intent"] = from // 本事实由哪个意图产生
 		}
 		// confidence 带进概览：让规划者一眼看出哪条结论只是 inferred（尤其否定结论
-		// 别当铁案）；evidence 较长，留给 node_detail(id)。
+		// 别当铁案）；inferred 追加"(待复核)"标记，提示可用 confirm_fact 复核升级。
+		// evidence 较长，留给 node_detail(id)。
 		var fp map[string]any
 		if json.Unmarshal(n.Payload, &fp) == nil {
 			if c, ok := fp["confidence"].(string); ok && c != "" {
+				if c == FactConfidenceInferred {
+					c += "(待复核)"
+				}
 				m["confidence"] = c
+			}
+			// 失败模式全局收敛：chain_dead=true 的事实带适用面信息透出，规划者据此
+			// 对同族目标跳过该链。chain_desc 一句话描述适用面，chain_scope=global/family。
+			if dead, ok := fp["chain_dead"].(bool); ok && dead {
+				m["chain_dead"] = true
+				if d, ok := fp["chain_desc"].(string); ok && d != "" {
+					m["chain_desc"] = d
+				}
+				if s, ok := fp["chain_scope"].(string); ok && s != "" {
+					m["chain_scope"] = s
+				}
 			}
 		}
 		recentFacts = append(recentFacts, m)
@@ -906,6 +921,21 @@ func compactNode(n *db.Node) map[string]any {
 	var p map[string]any
 	_ = json.Unmarshal(n.Payload, &p)
 	m := map[string]any{"id": n.ID, "state": n.State, "summary": p["summary"]}
+	// confidence 必须随节点一起回传：record_fact 的节点 state 恒为 "confirmed"，
+	// 真正的可信度只存在 payload 里。此前 list_facts 只给 state，分页查旧事实时
+	// 一条被自动降级的 inferred 阴性结论看起来与已坐实的结论完全一样，规划者会
+	// 把死路当定论。inferred 追加"(待复核)"标记，与 graph_overview 同一措辞。
+	if c, ok := p["confidence"].(string); ok && c != "" {
+		if strings.EqualFold(c, FactConfidenceInferred) {
+			c += "(待复核)"
+		}
+		m["confidence"] = c
+	}
+	// has_detail：告诉模型「这条还有更长的 detail 可下钻」。没有这个标记，模型
+	// 不知道哪条值得调 node_detail，只能全信摘要或盲试。
+	if d, ok := p["detail"].(string); ok && strings.TrimSpace(d) != "" {
+		m["has_detail"] = true
+	}
 	if n.Inherited {
 		inheritedMap(m, n.SourceTaskID)
 	}
@@ -1196,6 +1226,12 @@ func (t *ToolSet) proveGoal() einotool.BaseTool {
 			if err != nil || evidenceNode == nil || (evidenceNode.Kind != db.KindFact && evidenceNode.Kind != db.KindFinding) {
 				return toolErrorf("evidence_id 必须是本任务或直接关联任务的事实/漏洞节点"), nil
 			}
+			// 事实证据的可信度门槛：inferred(待复核)的阴性/推断结论不能直接证明目标，
+			// 否则"端口关闭/不可注入"这类未复核观察会被当成交付成果。先用成熟工具复核，
+			// 再 confirm_fact 升级为 confirmed。
+			if evidenceNode.Kind == db.KindFact && factConfidenceOf(evidenceNode) == FactConfidenceInferred {
+				return toolErrorf(fmt.Sprintf("证据事实 %d 仍是 inferred(待复核)，不能作为目标达成证据；先用成熟工具复核该结论并 confirm_fact 升级为 confirmed 后再 prove_goal", ev)), nil
+			}
 			if err := t.verifyGoal(goalNode, evidenceNode); err != nil {
 				return toolErrorf("prove_goal rejected by verifier: " + err.Error()), nil
 			}
@@ -1344,16 +1380,89 @@ type factItem struct {
 	Summary    string            `json:"summary"`
 	Detail     string            `json:"detail"`
 	Evidence   string            `json:"evidence"`   // 一行关键证据（命令+关键输出行），支撑结论、便于事后核对
-	Confidence string            `json:"confidence"` // observed（直接看到）| inferred（据现象推断）
+	Confidence string            `json:"confidence"` // observed（直接看到）| inferred（据现象推断）| confirmed（经复核坐实）
 	IntentID   json.RawMessage   `json:"intent_id"`
 	AssetIDs   []json.RawMessage `json:"asset_ids"`
+	// ChainDead 标记「某条攻击链对该目标【类别】已穷尽且走不通」，供规划者跨目标收敛
+	// （同一死链在家族每台机反复空转）。true 时本事实作为「全局/同族封死」信号，
+	// planner 生成新意图时过滤命中同链/同族的方向。
+	ChainDead  bool   `json:"chain_dead"`
+	ChainScope string `json:"chain_scope"` // global=所有同族目标都跳过(默认) | family=仅同技术栈/同类资产跳过
+	ChainDesc  string `json:"chain_desc"`  // 对该链的描述（如 "Laravel+绑本地DB 收割站"），供 planner 识别
+}
+
+// NormalizeChainScope 把 chain_scope 规范到两档；空/未知 → global（默认封死面最广，
+// 规划者宁可多跳过一条已证实的死链，也不愿家族内每台机再空转一遍）。
+func NormalizeChainScope(s string) string {
+	if strings.EqualFold(strings.TrimSpace(s), "family") {
+		return "family"
+	}
+	return "global"
+}
+
+// fact 可信度三档：自研工具的阴性结论"445 被封死"曾被当成铁案事实，planner 在错误
+// 事实上空转数轮。inferred 与 confirmed 必须和直接观察区分开。
+const (
+	FactConfidenceObserved  = "observed"  // 输出里直接看到的证据（默认）
+	FactConfidenceInferred  = "inferred"  // 推断/间接证据/自研工具阴性结论
+	FactConfidenceConfirmed = "confirmed" // 经复核/成熟工具验证坐实
+)
+
+// normalizeFactConfidence 把模型自报的 confidence 规范到三档：空/未识别 → observed（默认档）。
+func normalizeFactConfidence(c string) string {
+	switch strings.ToLower(strings.TrimSpace(c)) {
+	case FactConfidenceInferred:
+		return FactConfidenceInferred
+	case FactConfidenceConfirmed:
+		return FactConfidenceConfirmed
+	default:
+		return FactConfidenceObserved
+	}
+}
+
+// negativeConclusionPatterns 阴性结论的保守关键词检测（中英文）。宁误伤（多标 inferred）
+// 勿漏判：命中即强制 observed→inferred，需成熟工具复核后才能经 confirm_fact 升 confirmed。
+var negativeConclusionPatterns = []string{
+	"不可用", "被封", "无响应", "不存在", "不支持",
+	"not supported", "blocked", "unreachable", "no response", "filtered",
+}
+
+// isNegativeConclusion 判断文本（summary+detail）是否是"X 不可用/被封/不存在"类阴性结论。
+func isNegativeConclusion(text string) bool {
+	s := strings.ToLower(text)
+	for _, p := range negativeConclusionPatterns {
+		if strings.Contains(s, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// factDowngradeNote 阴性结论被自动降级时在工具返回里告知模型的话术。
+const factDowngradeNote = "阴性结论已标 inferred（不可直接当铁案事实）；用成熟工具/直接证据复核后可调 confirm_fact 升级为 confirmed。"
+
+// factConfidenceOf reads a fact node's payload confidence ("observed"/"inferred"/
+// "confirmed"). Legacy nodes without the field return "" (treated as observed by
+// callers that only need to reject the explicit inferred state).
+func factConfidenceOf(n *db.Node) string {
+	if n == nil || len(n.Payload) == 0 {
+		return ""
+	}
+	var p struct {
+		Confidence string `json:"confidence"`
+	}
+	if json.Unmarshal(n.Payload, &p) != nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(p.Confidence))
 }
 
 // recordOneFact 写一条 fact 节点并连到意图（intent→yields→fact）。defaultIntent 为
-// 批量时的默认意图（本条未给 intent_id 时用）。
-func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error) {
+// 批量时的默认意图（本条未给 intent_id 时用）。note 非空时是要随工具返回告知模型的
+// 提示（目前只有阴性结论被自动降级 inferred 这一种）。
+func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, string, error) {
 	if strings.TrimSpace(it.Summary) == "" {
-		return 0, fmt.Errorf("summary 不能为空")
+		return 0, "", fmt.Errorf("summary 不能为空")
 	}
 	payload := map[string]any{"summary": it.Summary}
 	if it.Detail != "" {
@@ -1362,8 +1471,29 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error)
 	if e := strings.TrimSpace(it.Evidence); e != "" {
 		payload["evidence"] = e
 	}
-	if c := strings.TrimSpace(it.Confidence); c != "" {
-		payload["confidence"] = c
+	// confidence 永远落库（默认 observed）——阴性结论强制降级 inferred：自研工具
+	// 的"被封/不可注入"类结论必须经成熟工具复核 + confirm_fact 才能当铁案。
+	conf := normalizeFactConfidence(it.Confidence)
+	var note string
+	if conf == FactConfidenceObserved && isNegativeConclusion(it.Summary+"\n"+it.Detail) {
+		conf = FactConfidenceInferred
+		note = factDowngradeNote
+	}
+	payload["confidence"] = conf
+	// 失败模式全局收敛：chain_dead 标记写进 payload，规划者据此过滤同链/同族方向。
+	// global=所有同族目标都跳过；family=仅同技术栈/同类资产。
+	if it.ChainDead {
+		payload["chain_dead"] = true
+		payload["chain_scope"] = NormalizeChainScope(it.ChainScope)
+		if d := strings.TrimSpace(it.ChainDesc); d != "" {
+			payload["chain_desc"] = d
+		}
+		// 封死结论必须被规划者采信，confidence 不得是 inferred——只有「手段已穷尽且
+		// 直接看到」才能封死一条链；证据弱就不该封（宁可不封，避免误杀有效方向）。
+		if conf == FactConfidenceInferred {
+			conf = FactConfidenceObserved
+			payload["confidence"] = conf
+		}
 	}
 	intent := pid(it.IntentID)
 	if intent <= 0 {
@@ -1372,19 +1502,19 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error)
 	if intent > 0 {
 		node, err := t.ts.GetNode(intent)
 		if err != nil || node == nil || node.Kind != db.KindIntent {
-			return 0, fmt.Errorf("intent_id 必须是本任务的意图（关联任务意图只读）")
+			return 0, "", fmt.Errorf("intent_id 必须是本任务的意图（关联任务意图只读）")
 		}
 	}
 	// a fact is its OWN node kind (distinct from a vuln finding).
 	id, err := t.ts.AddNode(db.KindFact, payload, 5, "confirmed", t.worker, pidList(it.AssetIDs))
 	if err != nil {
-		return 0, err
+		return 0, "", err
 	}
 	if intent > 0 {
 		_ = t.ts.Link(intent, db.RelYields, id) // chain: intent -> fact
 	}
 	t.writes.Facts++
-	return id, nil
+	return id, note, nil
 }
 
 func (t *ToolSet) recordFact() einotool.BaseTool {
@@ -1393,16 +1523,21 @@ func (t *ToolSet) recordFact() einotool.BaseTool {
 		"★facts 数组用于一次写多条【彼此不同】的结论（每条可省略 intent_id，默认用顶层 intent_id）。返回 ids 数组，与 facts 等长同序。\n"+
 		"⚠️只写你在工具输出里【真实看到】的结论，不要脑补。evidence 与 confidence 用来防止不准确的结论污染图谱：\n"+
 		"  · evidence=支撑本结论的【一行】关键证据（命令+最能证明的那一两行输出），**务必简洁**——细节已在 detail，这里不要再粘大段输出。\n"+
-		"  · confidence=observed（输出里直接看到）| inferred（据现象推断）。\n"+
-		"  · **否定类结论**（不可注入/端口关闭/未发现入口等）只写\"观察 + 试探性读法\"——陈述你实际看到什么，方向是否放弃由规划者综合全局定；务必给 evidence，手段没穷尽或证据弱（含只探一次、看起来像）标 inferred，确已穷尽且直接看到才标 observed。",
+		"  · confidence=observed（输出里直接看到）| inferred（据现象推断/间接证据/自研工具的阴性结论）| confirmed（经复核/成熟工具坐实——一般由 confirm_fact 升级而来，不要直接自标）。\n"+
+		"  · **否定类结论**（不可注入/端口关闭/未发现入口等）只写\"观察 + 试探性读法\"——陈述你实际看到什么，方向是否放弃由规划者综合全局定；务必给 evidence，手段没穷尽或证据弱（含只探一次、看起来像）标 inferred，确已穷尽且直接看到才标 observed。\n"+
+		"  · 系统规则：文本含\"不可用/被封/无响应/不存在/不支持/blocked/unreachable\"等阴性结论特征时，observed 会被【自动降为 inferred】并在返回里提示；之后你用成熟工具/直接证据复核坐实了，再调 confirm_fact 升级为 confirmed。"+
+		"★**失败模式全局收敛（chain_dead）**：当你在某目标上验证某条攻击链已**穷尽且走不通**（如\"Laravel 应用 docroot 泄露但无 DB 密码 / MySQL 绑 127.0.0.1 / 目标表不存在\"），且这属于【对某一类目标的常见死法】时，把本事实标 chain_dead=true——它会让规划者后续对【同族目标】自动跳过这条链，避免一台台重复空转。chain_scope：global（默认，所有同族目标都跳过）/ family（仅同技术栈/同类资产跳过）。 chain_desc 用一句话描述该链适用面（如\"Laravel+绑本地DB 收割站\"）。**只有手段已穷尽、直接看到才可标 chain_dead**（证据弱时系统会强制升为 observed 仍不算封死）；单个目标偶发受阻不是死链，不要乱标。",
 		obj(map[string]any{
 			"facts":      map[string]any{"type": "array", "description": "【有多条不同结论时用】事实数组，元素字段同下方顶层字段（summary/detail/evidence/confidence/intent_id/asset_ids）；省略 intent_id 则用顶层 intent_id。返回 ids 与本数组等长、同序。", "items": map[string]any{"type": "object"}},
 			"summary":    str("对本次探索结论的【总结性一句话】（是对 detail 的概括）"),
 			"intent_id":  idp("产生本事实的意图 id（你领到的意图；批量时作为各条默认）"),
 			"detail":     str("本事实的相关细节：把这次探索的多个观察事实都写进这里"),
 			"evidence":   str("【一行】关键证据：命令 + 最能证明结论的那一两行输出。务必简洁，不要粘大段输出（细节放 detail）。"),
-			"confidence": str("observed（输出里直接看到）| inferred（据现象推断）。否定结论务必如实标注。"),
-			"asset_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "相关资产 id（可选，0/1/多个）：该事实涉及哪些资产"},
+			"confidence":  str("observed（输出里直接看到）| inferred（据现象推断/间接证据/自研工具阴性结论）| confirmed（一般由 confirm_fact 复核升级，勿直接自标）。否定结论务必如实标注。"),
+			"asset_ids":   map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "相关资产 id（可选，0/1/多个）：该事实涉及哪些资产"},
+			"chain_dead":  map[string]any{"type": "boolean", "description": "（可选）标记该攻击链对某类目标已穷尽走不通，供规划者跨目标收敛跳过同链；默认 false。只有手段已穷尽、直接看到才可标 true。"},
+			"chain_scope": str("（可选，配合 chain_dead）global=所有同族目标都跳过(默认) | family=仅同技术栈/同类资产跳过"),
+			"chain_desc":  str("（可选，配合 chain_dead）一句话描述该链适用面，如 \"Laravel+绑本地DB 收割站\""),
 		}),
 		func(_ context.Context, in json.RawMessage) (string, error) {
 			var a struct {
@@ -1419,26 +1554,82 @@ func (t *ToolSet) recordFact() einotool.BaseTool {
 
 			ids := make([]int64, len(items))
 			errs := map[string]string{}
+			notes := map[string]string{}
 			for i, it := range items {
-				id, err := t.recordOneFact(it, defaultIntent)
+				id, note, err := t.recordOneFact(it, defaultIntent)
 				if err != nil {
 					errs[strconv.Itoa(i)] = err.Error()
 					continue
 				}
 				ids[i] = id
+				if note != "" {
+					notes[strconv.Itoa(i)] = note
+				}
 			}
 
 			if !batch { // 单条：保持原返回
 				if e, bad := errs["0"]; bad {
 					return toolErrorf(e), nil
 				}
-				return toolText(fmt.Sprintf("fact recorded: %d", ids[0])), nil
+				msg := fmt.Sprintf("fact recorded: %d", ids[0])
+				if n := notes["0"]; n != "" {
+					msg += "\n⚠️" + n
+				}
+				return toolText(msg), nil
 			}
 			out := map[string]any{"ids": ids}
 			if len(errs) > 0 {
 				out["errors"] = errs
 			}
+			if len(notes) > 0 {
+				out["notes"] = notes
+			}
 			return jsonResult(out)
+		})
+}
+
+// confirmFact 把一条 inferred 事实升级为 confirmed（阴性结论被自动降级后的配套出口：
+// worker/planner 用成熟工具/直接证据复核坐实，再经本工具盖章）。带审计
+// （confirmed_by/confirmed_at 落进 payload），fact 必须属于本任务。
+func (t *ToolSet) confirmFact() einotool.BaseTool {
+	return writeTool("confirm_fact",
+		"把一条 inferred 事实升级为 confirmed。【只有当你已用成熟工具/直接证据复核过该结论】才能调用——例如 record_fact 的阴性结论被系统自动降级后，你用 nmap/nc 等成熟工具复测坐实，再调本工具。必须同时给出复核证据（工具/命令 + 关键输出）。",
+		obj(map[string]any{
+			"fact_id":  idp("要升级为 confirmed 的事实节点 id（必须属于本任务）"),
+			"evidence": str("复核证据（必填，一行）：本次复核用的工具/命令 + 最能证明结论的关键输出。不能用原结论复述代替。"),
+		}, "fact_id", "evidence"),
+		func(_ context.Context, in json.RawMessage) (string, error) {
+			if t.ts == nil {
+				return toolErrorf("confirm_fact 未启用: ExplorationStore 未初始化"), nil
+			}
+			var a struct {
+				FactID   json.RawMessage `json:"fact_id"`
+				Evidence string          `json:"evidence"`
+			}
+			_ = json.Unmarshal(in, &a)
+			id := pid(a.FactID)
+			if id <= 0 {
+				return toolErrorf("fact_id 必填"), nil
+			}
+			node, err := t.ts.GetNode(id)
+			if err != nil || node == nil || node.Kind != db.KindFact {
+				return toolErrorf("fact_id 必须是本任务的事实节点（关联任务节点只读）"), nil
+			}
+			var p map[string]any
+			_ = json.Unmarshal(node.Payload, &p)
+			if prev, _ := p["confidence"].(string); prev == FactConfidenceConfirmed {
+				return toolText(fmt.Sprintf("fact %d 已是 confirmed，无需重复确认", id)), nil
+			}
+			if strings.TrimSpace(a.Evidence) == "" {
+				return toolErrorf("evidence 必填：请给出本次复核的工具/命令与关键输出；只复述原结论不算复核"), nil
+			}
+			if err := t.ts.ConfirmFactWithEvidence(id, t.worker, strings.TrimSpace(a.Evidence)); err != nil {
+				return toolErrorf(err.Error()), nil
+			}
+			if t.notify != nil {
+				t.notify() // 唤醒 planner：一条 inferred 事实被坐实，可能影响规划方向
+			}
+			return toolText(fmt.Sprintf("fact %d 已升级为 confirmed", id)), nil
 		})
 }
 

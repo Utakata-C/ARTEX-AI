@@ -1979,3 +1979,53 @@ func (s *ExplorationStore) ActivityByIDsForTerminalIntents(ids []int64) ([]Activ
 func (s *ExplorationStore) AddStandaloneFinding(taskID, nodeID int64, vulnclass, name, severity, summary, evidence, worker string, assetIDs []int64) (int64, error) {
 	return s.db.AddFinding(taskID, nodeID, vulnclass, name, severity, summary, evidence, worker, assetIDs)
 }
+
+// SetNodePayloadField 合并单个 payload 键到节点(用于给多目标 goal 打 payload.target,
+// 供 prove_goal 做「证据必须锚定到该目标」的强校验)。scoped 到本 exploration。
+// content_version 同步 bump,让已折叠 digest 的缓存体失效。
+func (s *ExplorationStore) SetNodePayloadField(id int64, key string, val any) error {
+	if strings.TrimSpace(key) == "" {
+		return fmt.Errorf("payload key 不能为空")
+	}
+	raw, err := json.Marshal(map[string]any{key: val})
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`UPDATE exploration_nodes
+SET payload = json_patch(payload, $1), content_version=content_version+1
+WHERE id=$2 AND exploration_id=$3`, string(raw), id, s.expID)
+	return err
+}
+
+// ConfirmFact 把本 exploration 的一条 fact 节点 confidence 升级为 confirmed，并写入审计
+// 字段（confirmed_by/confirmed_at）。scoped 到 kind='fact'，不会误改 intent/goal；无此
+// 事实时报错。content_version 与 SetNodeState 同步 bump，让已折叠 digest 的缓存体失效。
+func (s *ExplorationStore) ConfirmFact(id int64, origin string) error {
+	return s.ConfirmFactWithEvidence(id, origin, "")
+}
+
+// ConfirmFactWithEvidence 与 ConfirmFact 相同，但把本次复核证据一并写入 payload
+// （confirmation_evidence），让"为什么相信这条 inferred 结论"可审计。证据为空时
+// 行为与旧接口一致（系统/历史调用兼容）；agent 侧的 confirm_fact 工具要求非空。
+func (s *ExplorationStore) ConfirmFactWithEvidence(id int64, origin, evidence string) error {
+	if origin == "" {
+		origin = "system"
+	}
+	audit := map[string]any{
+		"confidence":   "confirmed",
+		"confirmed_by": origin,
+		"confirmed_at": time.Now().UTC().Format(time.RFC3339),
+	}
+	if strings.TrimSpace(evidence) != "" {
+		audit["confirmation_evidence"] = strings.TrimSpace(evidence)
+	}
+	raw, _ := json.Marshal(audit)
+	res, err := s.db.Exec(`UPDATE exploration_nodes SET payload = json_patch(payload, $1), content_version=content_version+1 WHERE id=$2 AND exploration_id=$3 AND kind='fact'`, string(raw), id, s.expID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("事实不存在")
+	}
+	return nil
+}
