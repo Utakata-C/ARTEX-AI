@@ -474,6 +474,10 @@ CREATE TABLE IF NOT EXISTS tools (
     kind        TEXT    NOT NULL DEFAULT 'builtin',
     exec JSON CHECK (json_valid(exec))   NOT NULL DEFAULT '{}',
     deferred    BOOLEAN NOT NULL DEFAULT false,
+    -- prefer:该工具是「本场景的首选」。绑定了它的 agent 会在 Bash 描述里收到一条
+    -- 代码固定指令,要求优先调用它(如用 httpagent 替代 curl/手写脚本),只有它
+    -- 实际不可用时才退回通用方式。见 server/assembly.go 的 preferredToolNote。
+    prefer      BOOLEAN NOT NULL DEFAULT false,
     updated_at  DATETIME NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now') || '000000+00:00')
 );
 

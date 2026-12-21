@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/jaykwok/artex/agent"
@@ -49,18 +50,34 @@ func TestWireTools(t *testing.T) {
 	if _, ok := worker["record_fact"]; !ok {
 		t.Error("worker lost record_fact")
 	}
+	// Bash pass-through contract: ToolResolve doesn't rewrite SDK generic tools'
+	// descriptions, EXCEPT for the code-fixed notes appended at the end (the
+	// interactive-shell note, disabled here via the env var above, and the
+	// preferredToolNote for prefer-marked tools bound to this agent). Worker is
+	// bound to http_request/port_scan (prefer=true via the one-time migration),
+	// so its Bash description must carry exactly that note and nothing else.
 	if bash, ok := worker["Bash"]; !ok {
 		t.Error("worker lost Bash (should pass through)")
 	} else {
 		_, gotDesc, _ := agent.ToolMeta(bash)
 		_, wantDesc, _ := agent.ToolMeta(einotools.NewBashTool(einotools.Config{}))
-		if gotDesc != wantDesc {
-			t.Error("Bash should pass through undecorated, but description changed")
+		if gotDesc == wantDesc {
+			t.Error("worker Bash should carry the preferredToolNote (http_request/port_scan are prefer-marked)")
+		} else if !strings.HasPrefix(gotDesc, wantDesc) || !strings.Contains(gotDesc, "专用工具优先") {
+			t.Errorf("worker Bash description changed beyond the preferred note:\n%s", gotDesc)
 		}
 	}
 	planner := names(resolve(ctx, "planner", base))
 	if _, ok := planner["record_fact"]; ok {
 		t.Error("planner should not get record_fact (not bound)")
+	}
+	// Planner is bound to no prefer-marked tool → its Bash stays fully undecorated.
+	if bash, ok := planner["Bash"]; ok {
+		_, gotDesc, _ := agent.ToolMeta(bash)
+		_, wantDesc, _ := agent.ToolMeta(einotools.NewBashTool(einotools.Config{}))
+		if gotDesc != wantDesc {
+			t.Error("planner Bash should pass through undecorated (no prefer-bound tools), but description changed")
+		}
 	}
 
 	t.Cleanup(func() { _ = pg.UpsertToolForce(rf.Key, rf.Description, rf.Schema, mustJSON(rf.Agents)) })

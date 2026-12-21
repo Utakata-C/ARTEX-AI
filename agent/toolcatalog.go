@@ -64,7 +64,7 @@ func builtinToolsByAgent() map[string][]einotool.BaseTool {
 		"worker":    ts.WorkerTools(),
 		"goals":     {ts.setGoals(), ts.setConstraints()},
 		"auto":      {ts.addFinding(), ts.insertAssets(), ts.addCompanyScope(), ts.listAssets(), ts.listCompanies()},
-		"pentest":   {ts.listAssets(), ts.insertAssets(), ts.addFinding(), ts.listFindings(), ts.listCompanies(), ts.httpRequest(), ts.fileQuery(), ts.jsExtract()},
+		"pentest":   {ts.listAssets(), ts.insertAssets(), ts.addFinding(), ts.listFindings(), ts.listCompanies(), ts.httpRequest(), ts.portScan(), ts.fileQuery(), ts.jsExtract(), ts.dnsLookup()},
 	}
 }
 

@@ -352,6 +352,31 @@ func seedToolsAndResolver(pg *db.DB, domainReg map[string]einotool.BaseTool) fun
 		}
 	}
 	const bashInteractiveShellNote = "\n\n需要【交互输入】的程序（msfconsole / ssh 交互登录 / mysql、psql、python 等 REPL / 密码或 yes/no 提示 / nc 反弹 shell）不要用 Bash（它没有 stdin、会卡住），改用 shell_open 开交互会话（用完 shell_close）。一次性、非交互命令仍用 Bash。"
+	// 一次性:把内置 http_request / port_scan 标记为「首选」。绑定了它们的 agent 的
+	// Bash 描述里会追加 preferredToolNote(优先调用、失败再退回 curl/脚本)。flag 守卫
+	// 保证只做一次,用户之后手动关掉 prefer 不会被重启重新打开。
+	for _, m := range []struct{ flag, key string }{
+		{"http_request_prefer_v1", "http_request"},
+		{"port_scan_prefer_v1", "port_scan"},
+	} {
+		if v, _, _ := pg.GetSetting(m.flag); v != "true" {
+			if _, err := pg.Exec(`UPDATE tools SET prefer=true WHERE key=$1`, m.key); err != nil {
+				log.Printf("[tools] %s prefer 迁移失败: %v", m.key, err)
+			} else if err := pg.SetSetting(m.flag, "true"); err != nil {
+				log.Printf("[tools] %s prefer flag 写入失败: %v", m.key, err)
+			}
+		}
+	}
+	// 一次性:存量库里把 port_scan 补绑给 pentest(新库由 BuiltinToolSeeds 直接写入;
+	// 老库的 tools 行可能是先于本次移植 seed 的,agents 数组不会自动更新)。
+	const portPentestBindFlag = "port_scan_pentest_bind_v1"
+	if v, _, _ := pg.GetSetting(portPentestBindFlag); v != "true" {
+		if err := pg.AddAgentToToolBinding("pentest", []string{"port_scan"}); err != nil {
+			log.Printf("[tools] port_scan 绑定 pentest 失败: %v", err)
+		} else if err := pg.SetSetting(portPentestBindFlag, "true"); err != nil {
+			log.Printf("[tools] port_scan pentest flag 写入失败: %v", err)
+		}
+	}
 	return func(ctx context.Context, agentKey string, tools []einotool.BaseTool) []einotool.BaseTool {
 		rows, err := pg.ListTools()
 		if err != nil {
@@ -427,8 +452,41 @@ func seedToolsAndResolver(pg *db.DB, domainReg map[string]einotool.BaseTool) fun
 				}
 			}
 		}
+		// preferred: 标了 prefer 的工具 → 在 Bash 描述里追加"优先调用"指令。
+		// 只列**本 agent 实际可调用**的(out),避免指向一个不存在的工具。内置工具
+		// 也可能被标记为首选(如 http_request),所以不排除 system 行。
+		var preferred []string
+		for _, t := range out {
+			if row, ok := byKey[einotools.ToolName(t)]; ok && row.Prefer {
+				preferred = append(preferred, "- "+row.Key+": "+firstLine(row.Description, 120))
+			}
+		}
+		if len(preferred) > 0 {
+			note := preferredToolNote(preferred)
+			for i, t := range out {
+				name, desc, sc := agent.ToolMeta(t)
+				if name == "Bash" {
+					out[i] = agent.DecorateTool(t, desc+note, sc)
+					break
+				}
+			}
+		}
 		return out
 	}
+}
+
+// preferredToolNote 生成"专用工具优先"的代码固定指令,追加到 Bash 描述。
+//
+// 为什么走 Bash 描述而不是系统提示:模型在决定"怎么发这个请求"时读的是 Bash 的
+// 工具说明;把纪律放在它真正犹豫的那个位置,比放在几十条系统提示里更有效。
+//
+// 为什么要写"何时才允许退回":只写"优先"会让模型在第一次失败后就放弃;只写"必须用"
+// 则会在工具真的坏掉时卡死。所以把退回条件写成可观测的事实(报错/超时/缺依赖),
+// 并要求留下"为什么退回"的痕迹,防止静默绕开。
+func preferredToolNote(preferred []string) string {
+	return "\n\n**专用工具优先(不可编辑)**：本会话可使用以下首选工具，凡其适用场景必须优先调用，不要先用 Bash 里的等价做法：\n" +
+		strings.Join(preferred, "\n") +
+		"\n只有在首选工具**实际不可用**时才退回通用方式（curl/httpx、手写脚本等）：①调用报错/超时/被拦截；②明确提示缺少参数或环境依赖。退回时在 record_fact 的 evidence 或本次结论里写一句「<工具> 失败：<原因>，改用 <通用方式>」。**禁止**因为\"想自己控制细节\"或\"一次没成功\"就跳过它；它可用时也不要再用 curl 对同一目标做重复请求。"
 }
 
 func contains(ss []string, v string) bool {

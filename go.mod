@@ -58,6 +58,10 @@ require (
 	modernc.org/memory v1.11.0 // indirect
 )
 
+replace httpagent => ./third_party/httpagent
+
+replace localtools => ./third_party/localtools
+
 require (
 	github.com/bmatcuk/doublestar/v4 v4.10.0
 	github.com/cloudwego/eino v0.9.24
@@ -79,8 +83,7 @@ require (
 	httpagent v0.0.0
 	localtools v0.0.0
 	modernc.org/sqlite v1.52.0
+	portscan v0.0.0
 )
 
-replace httpagent => ./third_party/httpagent
-
-replace localtools => ./third_party/localtools
+replace portscan => ./third_party/portscan

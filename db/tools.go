@@ -19,10 +19,11 @@ type Tool struct {
 	Kind        string          `json:"kind"`     // builtin | command | script | http
 	Exec        json.RawMessage `json:"exec"`     // 自定义工具执行规格(kind!=builtin)
 	Deferred    bool            `json:"deferred"` // schema 延迟（走 Eino tool_search 动态加载）
+	Prefer      bool            `json:"prefer"`   // 「本场景首选」：绑定它的 agent 在 Bash 描述里收到优先调用指令
 	Calls       int             `json:"calls"`    // runtime ledger aggregate; not stored in tools
 }
 
-const toolCols = `key, system, description, schema, agents, enabled, kind, exec, deferred`
+const toolCols = `key, system, description, schema, agents, enabled, kind, exec, deferred, prefer`
 
 // SeedTool inserts a built-in tool's code-defined defaults ONCE. ON CONFLICT DO
 // NOTHING: an existing row (possibly edited in the UI) is never overwritten on
@@ -107,7 +108,7 @@ func (d *DB) RefreshToolDefaults(key, desc string, schema json.RawMessage) error
 func scanTool(rows interface{ Scan(...any) error }) (*Tool, error) {
 	var t Tool
 	var agents []byte
-	if err := rows.Scan(&t.Key, &t.System, &t.Description, &t.Schema, &agents, &t.Enabled, &t.Kind, &t.Exec, &t.Deferred); err != nil {
+	if err := rows.Scan(&t.Key, &t.System, &t.Description, &t.Schema, &agents, &t.Enabled, &t.Kind, &t.Exec, &t.Deferred, &t.Prefer); err != nil {
 		return nil, err
 	}
 	if len(agents) > 0 {
@@ -163,9 +164,9 @@ func (d *DB) CreateCustomTool(t *Tool) error {
 		agents = json.RawMessage("[]")
 	}
 	_, err := d.Exec(`
-INSERT INTO tools(key, system, description, schema, agents, enabled, kind, exec, deferred)
-VALUES ($1, false, $2, $3, $4, $5, $6, $7, $8)`,
-		t.Key, t.Description, schema, agents, t.Enabled, t.Kind, exec, t.Deferred)
+INSERT INTO tools(key, system, description, schema, agents, enabled, kind, exec, deferred, prefer)
+VALUES ($1, false, $2, $3, $4, $5, $6, $7, $8, $9)`,
+		t.Key, t.Description, schema, agents, t.Enabled, t.Kind, exec, t.Deferred, t.Prefer)
 	return err
 }
 
@@ -185,9 +186,9 @@ func (d *DB) UpdateCustomTool(t *Tool) error {
 		agents = json.RawMessage("[]")
 	}
 	_, err := d.Exec(`
-UPDATE tools SET updated_at=now(), description=$2, schema=$3, agents=$4, enabled=$5, kind=$6, exec=$7, deferred=$8
+UPDATE tools SET updated_at=now(), description=$2, schema=$3, agents=$4, enabled=$5, kind=$6, exec=$7, deferred=$8, prefer=$9
 WHERE key=$1 AND system=false`,
-		t.Key, t.Description, schema, agents, t.Enabled, t.Kind, exec, t.Deferred)
+		t.Key, t.Description, schema, agents, t.Enabled, t.Kind, exec, t.Deferred, t.Prefer)
 	return err
 }
 

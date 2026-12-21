@@ -584,9 +584,16 @@ func (t *ToolSet) WorkerTools() []einotool.BaseTool {
 		t.nodeDetail(),
 		// http_request：内置浏览器指纹 HTTP 客户端，优先替代 curl/手写脚本（见 httptool.go）。
 		t.httpRequest(),
+		// port_scan：内置端口连通性扫描（见 porttool.go），替代现写扫描脚本。
+		t.portScan(),
 		// file_query / js_extract：本地大文件的定向读取与批量提取（见 filequery.go / jsextract.go），
 		// 替代反复 Get-Content + 换正则。超大响应体/提取输入都落在意图工作目录内。
 		t.fileQuery(), t.jsExtract(),
+		// key_extract：私钥块 + BIP39 助记词内容提取（见 keystuff_tool.go），
+		// 主动(抓 URL/扫文件)与被动(从已有文本提取)共用一套判据，替代现写正则。
+		t.keyExtract(),
+		// dns_lookup：批量 DNS 解析（见 dnstool.go）。
+		t.dnsLookup(),
 		// 以下工具仍【不给】worker，只留给 planner/main（读上下文、跨 work 复盘是规划职责，
 		// worker 只做单条意图的执行与写回）：list_facts / list_companies / list_worker_traces。
 	}

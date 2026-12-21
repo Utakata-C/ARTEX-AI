@@ -125,6 +125,11 @@ func (d *DB) applySchema() error {
 	if _, err = tx.Exec(schemaSQL + llmRecordsSchema + llmUsageSchema); err != nil {
 		return fmt.Errorf("apply SQLite schema: %w", err)
 	}
+	// tools.prefer:「专用工具优先」标记(见 server/assembly.go 的 preferredToolNote)。
+	// 新库由 CREATE TABLE 带上;存量库在这里补列(PRAGMA 已存在则空操作)。
+	if err = ensureColumn(tx, "tools", "prefer", "BOOLEAN NOT NULL DEFAULT false"); err != nil {
+		return fmt.Errorf("migrate tools.prefer: %w", err)
+	}
 	if version > 0 && version < 3 {
 		if err = ensureColumn(tx, "llm_profiles", "supports_vision", "BOOLEAN NOT NULL DEFAULT true"); err != nil {
 			return fmt.Errorf("migrate SQLite v2->v3: %w", err)

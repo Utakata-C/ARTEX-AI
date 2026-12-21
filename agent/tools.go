@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"strconv"
 	"strings"
 	"sync"
@@ -85,6 +86,10 @@ type ToolSet struct {
 	// httpProxy is the task egress proxy used by http_request/js_extract when
 	// the caller doesn't pass an explicit proxy. Empty = direct.
 	httpProxy string
+	// taskDial, if set, routes port_scan's raw TCP dials through the task
+	// tunnel (engine wiring); nil = direct dial. Ported from ARTEX-INNA where
+	// it was tunnel-aware; the tunnel subsystem lands later.
+	taskDial func(ctx context.Context, network, addr string) (net.Conn, error)
 	// fileMu/fileHashes cache per-file content hashes within one run so
 	// file_query mode=info can report "changed" without re-reading.
 	fileMu     sync.Mutex
@@ -186,6 +191,12 @@ func (t *ToolSet) SetTaskID(id int64) { t.taskID = id }
 
 // SetHTTPProxy wires the task egress proxy used by http_request/js_extract.
 func (t *ToolSet) SetHTTPProxy(proxy string) { t.httpProxy = strings.TrimSpace(proxy) }
+
+// SetTaskDial wires the task-tunnel-aware raw TCP dialer used by port_scan.
+// nil (default) = direct dial.
+func (t *ToolSet) SetTaskDial(fn func(ctx context.Context, network, addr string) (net.Conn, error)) {
+	t.taskDial = fn
+}
 
 // SetCoverageEnabled records whether this task has the asset-coverage feature on
 // (default enabled). Passing false makes graphOverviewData omit the coverage block
