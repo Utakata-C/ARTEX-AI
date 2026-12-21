@@ -766,6 +766,25 @@ func (a *AssetStore) FindingMetaByNodeID(taskID int64) (map[int64]FindingMeta, e
 	return a.db.FindingMetaByNodeID(taskID)
 }
 
+// FindingAssetIDsByNodeID 返回挂在某探索 finding 节点上的独立 findings 行的 asset_ids
+// (无独立行为 nil)。多目标 prove_goal 用它做「证据资产是否属于目标」的强校验。
+func (a *AssetStore) FindingAssetIDsByNodeID(nodeID int64) ([]int64, error) {
+	if nodeID <= 0 {
+		return nil, nil
+	}
+	var raw []byte
+	err := a.db.QueryRow(`SELECT COALESCE(asset_ids,'[]') FROM findings WHERE node_id=$1 LIMIT 1`, nodeID).Scan(&raw)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var ids []int64
+	_ = json.Unmarshal(raw, &ids)
+	return ids, nil
+}
+
 // FindingMetaByNodeID maps a task's finding node ids to their standalone-row
 // metadata, so the per-task view (which reads exploration nodes) can show and
 // edit the same status — and the same anchored assets — as the global 发现 page.

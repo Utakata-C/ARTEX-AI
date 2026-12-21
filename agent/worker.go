@@ -10,16 +10,16 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cloudwego/eino/adk"
+	"github.com/cloudwego/eino/components/model"
+	einotool "github.com/cloudwego/eino/components/tool"
+	"github.com/cloudwego/eino/schema"
 	"github.com/jaykwok/artex/db"
 	"github.com/jaykwok/artex/intercept"
 	"github.com/jaykwok/artex/internal/einoruntime/checkpoint"
 	"github.com/jaykwok/artex/internal/einoruntime/middleware"
 	"github.com/jaykwok/artex/internal/einoruntime/runner"
 	einotools "github.com/jaykwok/artex/internal/einoruntime/tools"
-	"github.com/cloudwego/eino/adk"
-	"github.com/cloudwego/eino/components/model"
-	einotool "github.com/cloudwego/eino/components/tool"
-	"github.com/cloudwego/eino/schema"
 )
 
 // WebSearchOpts is the web-search backend selection pushed into each agent.
@@ -50,9 +50,12 @@ type Worker struct {
 	extraTools        []einotool.BaseTool
 	injectConstraints func() bool
 	nonStreamingFn    func() bool
-	maxTokensFn       func() int
-	supportsVisionFn  func() bool
-	hooks             *RuntimeHooks
+	// multiTargetFn reports whether the task is multi-target. True = the intent's
+	// owning target is enforced (target isolation rule + per-intent target block).
+	multiTargetFn    func(taskID int64) bool
+	maxTokensFn      func() int
+	supportsVisionFn func() bool
+	hooks            *RuntimeHooks
 }
 
 // WorkerSessionID returns the stable SQLite session key used by a worker intent.
@@ -89,6 +92,15 @@ func (w *Worker) SetRunTimeout(run time.Duration)           { w.runTimeout = run
 func (w *Worker) SetCompactionWindowResolver(fn func() int) { w.windowFn = fn }
 func (w *Worker) SetProxy(addr, caCert string)              { w.proxyAddr, w.proxyCACert = addr, caCert }
 func (w *Worker) SetWebSearch(o WebSearchOpts)              { w.webSearch = o }
+
+// SetMultiTargetResolver wires the per-task multi-target flag. Multi-target tasks
+// append the target isolation rule to the worker system prompt and trim the graph
+// overview to the intent's own target (see renderWorkerGraphOverview).
+func (w *Worker) SetMultiTargetResolver(fn func(taskID int64) bool) { w.multiTargetFn = fn }
+
+func (w *Worker) multiTargetForTask(taskID int64) bool {
+	return w.multiTargetFn != nil && w.multiTargetFn(taskID)
+}
 
 func (w *Worker) maxTokens() int {
 	if w.maxTokensFn == nil {
@@ -201,8 +213,28 @@ func renderIntentTask(intent *db.Node) string {
 	return fmt.Sprintf("\n\n【你领到的意图（本次唯一任务：只做这一条、只产生事实、做完即停）】：\n%s\n意图 id: %d（写回 record_fact / report_finding 时传它）", string(intent.Payload), intent.ID)
 }
 
-func renderWorkerGraphOverview(data map[string]any) string {
+func renderWorkerGraphOverview(data map[string]any, target string) string {
+	// coverage 度量字段是给规划者的信号,与 worker「只做领到的那条意图」的职责边界
+	// 相悖 → 剔除(保持原版行为:整块删除)。
 	delete(data, "coverage")
+	// 多目标任务:worker 只看自己这条意图所属的目标。其他目标的进度/资产对它是噪音，
+	// 更容易诱发「顺手关联一下」的跨目标推理——直接不展示。
+	if mt, ok := data["multi_target"].(map[string]any); ok {
+		if strings.TrimSpace(target) == "" {
+			delete(data, "multi_target")
+		} else {
+			kept := map[string]any{"mode": "independent", "focus": target}
+			if rows, ok := mt["targets"].([]map[string]any); ok {
+				for _, r := range rows {
+					if s, _ := r["target"].(string); mtNormalizeTarget(s) == mtNormalizeTarget(target) {
+						kept["targets"] = []map[string]any{r}
+						break
+					}
+				}
+			}
+			data["multi_target"] = kept
+		}
+	}
 	b, err := json.Marshal(data)
 	if err != nil {
 		return ""
@@ -278,7 +310,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	}
 	var overview string
 	if resumeParams == nil && len(priorMsgs) == 0 {
-		overview = renderWorkerGraphOverview(tsx.graphOverviewData(ctx))
+		// 多目标模式下意图 payload 带 target(add_intent 写入):worker 态势只保留
+		// 该目标的进度,避免跨目标推理。单目标 target 恒为空,行为不变。
+		overview = renderWorkerGraphOverview(tsx.graphOverviewData(ctx), intentTargetOf(intent.Payload))
 	}
 
 	// Keep the static role prompt + deferred tool list before DynamicBoundary so
@@ -290,6 +324,14 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	}
 	var dyn strings.Builder
 	dyn.WriteString(strings.TrimPrefix(workerArtifactSpec(runDir), "\n\n"))
+	if w.multiTargetForTask(taskID) {
+		// 多目标任务:目标之间默认无关联,各自为战;代码固定尾,DB 正文改不掉。
+		dyn.WriteString(multiTargetIsolationRule)
+	}
+	if tg := intentTargetOf(intent.Payload); tg != "" {
+		dyn.WriteString("\n\n【本意图所属目标】" + tg + "：只操作属于该目标的资产/主机，只把该目标的产出当证据；" +
+			"不得引用或复用到其他目标的结论、凭据、token、会话，也不得用该目标的结果推断其他目标。发现跨目标的线索时只登记为线索、不要动手。")
+	}
 	if w.wantConstraints() {
 		dyn.WriteString(constraintBlock(ts))
 	}

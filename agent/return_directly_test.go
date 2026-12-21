@@ -207,7 +207,7 @@ func TestSetGoalsReturnDirectlyScope(t *testing.T) {
 			},
 		}
 
-		goals := DecomposeGoalsWithProvider(context.Background(), mdl, t.TempDir(), "get admin session", "no brute force", nil, ts, 0, true, 0, nil)
+		goals := DecomposeGoalsWithProvider(context.Background(), mdl, t.TempDir(), "get admin session", "no brute force", nil, ts, 0, nil, false, true, 0, nil)
 		if len(goals) != 1 || goals[0].Text != "obtain admin session" {
 			t.Fatalf("decomposed goals = %+v", goals)
 		}
@@ -237,7 +237,7 @@ func TestSetGoalsReturnDirectlyScope(t *testing.T) {
 			},
 		}
 
-		goals := DecomposeGoalsWithProvider(context.Background(), mdl, t.TempDir(), "read /flag", "", nil, ts, 0, true, 0, nil)
+		goals := DecomposeGoalsWithProvider(context.Background(), mdl, t.TempDir(), "read /flag", "", nil, ts, 0, nil, false, true, 0, nil)
 		if len(goals) != 1 || goals[0].Text != "read /flag" {
 			t.Fatalf("decomposed goals = %+v", goals)
 		}

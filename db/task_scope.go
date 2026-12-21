@@ -32,6 +32,51 @@ type TaskScope struct {
 // them ambiguous), and anything not in host:port form are returned unchanged. Scope
 // is host/net based, so the port from a target like "10.0.188.136:3000" or
 // "api.example.com:8080" is simply discarded rather than baked into the key.
+// InferScopeKind 把一个原始目标(域名/IP/CIDR/URL/host:port)映射为 task_scope 的
+// kind+value：
+//   - 裸根域 test.com              → root_domain（覆盖自身及所有子域）
+//   - 带子域 app.test.com          → subdomain（精确主机，不向上/向旁扩）
+//   - URL https://app.test.com/x   → 同上，取主机名
+//   - IP / CIDR                    → ip / cidr
+//
+// 这是「用户给了什么就授权什么」的落地：指定子域/IP 的任务不会被自动放宽到根域/网段。
+func InferScopeKind(raw string) (kind, value string, ok bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", "", false
+	}
+	// CIDR 必须先把整串当网段解析：normalizeTargetValue 会把 "/" 之后当路径截掉。
+	if strings.Contains(raw, "/") {
+		if _, _, err := net.ParseCIDR(raw); err == nil {
+			return "cidr", raw, true
+		}
+	}
+	v := normalizeTargetValue(raw)
+	if v == "" {
+		return "", "", false
+	}
+	host := stripHostPort(v)
+	if ip := net.ParseIP(host); ip != nil {
+		return "ip", ip.String(), true
+	}
+	d := DomainKey(host)
+	if d == "" {
+		return "", "", false
+	}
+	// 单标签主机（内网 NetBIOS 名 / localhost）没有可注册根域：按精确子域处理。
+	if !strings.Contains(d, ".") {
+		return "subdomain", d, true
+	}
+	root, _ := RootDomain(d)
+	if root == "" {
+		return "", "", false
+	}
+	if strings.EqualFold(root, d) {
+		return "root_domain", d, true
+	}
+	return "subdomain", d, true
+}
+
 func stripHostPort(v string) string {
 	v = strings.TrimSpace(v)
 	if host, _, err := net.SplitHostPort(v); err == nil {

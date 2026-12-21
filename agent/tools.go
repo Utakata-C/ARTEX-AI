@@ -9,10 +9,10 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/jaykwok/artex/db"
-	einotools "github.com/jaykwok/artex/internal/einoruntime/tools"
 	"github.com/cloudwego/eino/adk"
 	einotool "github.com/cloudwego/eino/components/tool"
+	"github.com/jaykwok/artex/db"
+	einotools "github.com/jaykwok/artex/internal/einoruntime/tools"
 )
 
 // compactIntents distills intents to {id, summary, state, asset_ids, parents,
@@ -72,7 +72,17 @@ type ToolSet struct {
 	ownerNode int64
 	GoalMet   bool
 	Reason    string
-	writes    WriteCounts
+	// multiTarget = 本任务为多目标模式:单点成功不得收官,prove_goal 只接受逐目标 goal,
+	// 且 abandoned(不可达已关闭)与 met 一样计入「已收敛」。由任务行 target_mode 驱动。
+	multiTarget bool
+	// taskTargets 是多目标任务的权威目标清单(已按根域归并)。用于:意图归属校验
+	// (add_intent.target 必须命中清单)、态势里的逐目标进度/焦点目标。空 = 非多目标
+	// 或目标集尚未声明。
+	taskTargets []string
+	// declareTargets, if set, is the set_targets backend (group by root, persist on the
+	// task, create per-target goals, register task scope). Wired by the planner.
+	declareTargets func(raw []string, confidence float64, reason string) (int, error)
+	writes         WriteCounts
 	// killWork, if set, terminates a running work by intent id (engine callback,
 	// wired by the planner). nil = the kill_work tool reports unavailable.
 	killWork func(intentID int64) error
@@ -149,6 +159,22 @@ func (t *ToolSet) SetNotify(fn func()) { t.notify = fn }
 
 // SetNotifyFinding wires the finding-wake callback (see ToolSet.notifyFinding).
 func (t *ToolSet) SetNotifyFinding(fn func(int64, string)) { t.notifyFinding = fn }
+
+// SetMultiTarget marks this ToolSet's task as multi-target: one goal per target,
+// single-target success must not complete the task.
+func (t *ToolSet) SetMultiTarget(v bool) { t.multiTarget = v }
+
+// SetTaskTargets wires the task's authoritative target list (multi-target mode).
+// Read by add_intent's per-target attribution and by the multi_target overview.
+func (t *ToolSet) SetTaskTargets(targets []string) {
+	t.taskTargets = db.NormalizeTargets(targets)
+}
+
+// SetDeclareTargets wires the set_targets backend (declared after reconnaissance
+// when the task was created without an explicit target list, e.g. FOFA-driven).
+func (t *ToolSet) SetDeclareTargets(fn func([]string, float64, string) (int, error)) {
+	t.declareTargets = fn
+}
 
 // EnrichTrigger is the enrichment engine seen from the tool layer (see package
 // enrich). Kept as an interface here to avoid coupling agent → enrich.
@@ -592,6 +618,13 @@ func (t *ToolSet) graphOverviewData(ctx context.Context) map[string]any {
 			if len(m) > 0 {
 				out["coverage"] = m
 			}
+		}
+	}
+	// 多目标任务:逐目标进度 + 焦点目标。让规划者按「一次只推进一个目标」的节奏
+	// 分配预算，而不是把整批无关企业的资产当成一个面来串联。
+	if t.multiTarget && len(t.taskTargets) > 0 {
+		if mt := t.multiTargetOverview(); mt != nil {
+			out["multi_target"] = mt
 		}
 	}
 	return out
@@ -1081,6 +1114,7 @@ func (t *ToolSet) nodeDetail() einotool.BaseTool {
 // intentItem 是 add_intent 批量/单条的一条探索方向。
 type intentItem struct {
 	Summary   string            `json:"summary"`
+	Target    string            `json:"target"`
 	AssetIDs  []json.RawMessage `json:"asset_ids"`
 	ParentIDs []json.RawMessage `json:"parent_ids"`
 	Priority  int               `json:"priority"`
@@ -1110,7 +1144,39 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 		priority = 5
 	}
 	anchors := pidList(it.AssetIDs)
+	// 多目标任务:每条意图必须归属清单里的某一个目标。资产的归属由资产主机名
+	// (domain/root_domain/ip/url)匹配目标得到；资产跨目标、或资产不在任何目标
+	// 范围内，直接拒绝——跨目标组合是多目标任务的硬红线，必须在派活前拦住。
+	target := strings.TrimSpace(it.Target)
+	if t.multiTarget && len(t.taskTargets) > 0 {
+		if target != "" {
+			matched, ok := mtTargetInList(t.taskTargets, target)
+			if !ok {
+				return 0, fmt.Errorf("target %q 不在本任务目标清单内：多目标任务里每条意图必须归属清单中的某一个目标，不得跨目标", target)
+			}
+			target = matched
+		}
+		if len(anchors) > 0 && t.as != nil {
+			if assets, err := t.as.GetByIDs(anchors); err == nil && len(assets) > 0 {
+				resolved, ok := mtResolveAssetTargets(t.taskTargets, assets)
+				if !ok {
+					return 0, fmt.Errorf("asset_ids 里有资产不属于本任务的任何目标：多目标模式下只能对本任务目标范围内的资产派意图（越界资产请先登记归属或用 add_task_scope 纳入）")
+				}
+				if len(resolved) > 1 {
+					return 0, fmt.Errorf("asset_ids 跨了多个目标（%s）：多目标任务里禁止跨目标组合，请按目标拆成多条意图", strings.Join(resolved, "、"))
+				}
+				if target == "" {
+					target = resolved[0]
+				} else if mtNormalizeTarget(target) != mtNormalizeTarget(resolved[0]) {
+					return 0, fmt.Errorf("意图声明的 target=%s 与 asset_ids 归属的目标 %s 不一致", target, resolved[0])
+				}
+			}
+		}
+	}
 	payload := map[string]any{"summary": it.Summary}
+	if target != "" {
+		payload["target"] = target
+	}
 	if len(anchors) > 0 {
 		payload["asset_ids"] = anchors
 	}
@@ -1140,6 +1206,7 @@ func (t *ToolSet) addIntent() einotool.BaseTool {
 		obj(map[string]any{
 			"intents":    map[string]any{"type": "array", "description": "【优先用这个】要新增的探索方向数组，按顺序处理。每个元素字段同下方顶层字段（summary/asset_ids/parent_ids/priority）。返回 ids 与本数组等长、同序。", "items": map[string]any{"type": "object"}},
 			"summary":    str("[单条] 一句话描述这个探索方向：做什么+为什么。已写清方向即可，不依赖资产 id。"),
+			"target":     str("【多目标任务必填】本意图归属的目标（必须原样等于任务目标清单里的某一项）。多目标模式下各目标彼此独立、来自不同企业：意图只能服务一个目标，asset_ids 的资产也必须都属于该目标；跨目标的组合链会被拒绝。"),
 			"asset_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "本方向要测试/攻击的【目标资产 id】（**尽量传**，0/1/多个；是 list_assets 返回的资产 id，不是探索节点 id）：这条探索方向针对哪些资产（站点/接口/参数/主机等）。只要方向围绕某些具体资产就务必传上——它是「这条探索打哪些目标」的结构化标记，用于覆盖去重、把意图连入资产链路。仅当纯全局侦察、确实没有具体目标资产时才留空。"},
 			"parent_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "上游锚点 id（可选，0/1/多个）：本方向由哪些【已确认的事实(fact)/发现(finding)】综合得出。**只能填已存在的 fact/finding 节点 id,不能填意图/目标/提示**——意图必须锚在已确认知识上,发现驱动而非凭空规划。多个事实共同产生一个新意图就传多个;顶层全新侦察方向请留空（会自动挂到任务起点 origin fact）。"},
 			"priority":   intp("优先级 0-10，默认5"),
@@ -1200,6 +1267,120 @@ func (t *ToolSet) listGoals() einotool.BaseTool {
 		})
 }
 
+// setTargetsTool 让规划者在侦察确定目标集后声明多目标任务的目标(按根域名归并)。
+func (t *ToolSet) setTargetsTool() einotool.BaseTool {
+	return t.writeExpTool("set_targets",
+		"【仅多目标任务】声明本任务要各自达成最终结果的目标集合(系统会自动按根域名归并:同一根域的子域算一个目标)。"+
+			"用于「建任务时没给具体目标」的场景(例如只给搜索引擎 key、要自己搜资产):侦察确定主目标后调用,系统会为每个目标建立独立 goal 并登记测试范围,全部达成(或关闭不可达)才收官。也可用于补充/修正目标集。"+
+			"**只声明归属置信度 ≥0.70 的目标**：侦察可以广泛收集候选，但低置信候选只登记为资产/线索，不纳入测试范围。",
+		obj(map[string]any{
+			"targets":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "目标清单(域名 / IP)。同一根域的子域会自动归并为一个目标"},
+			"confidence": map[string]any{"type": "number", "description": "本批目标的归属置信度 0~1，必须 ≥0.70；依据应来自根域关系/网段/CNAME/品牌/搜索证据等。未提供按最低阈值 0.70 处理。"},
+			"reason":     str("归属依据（搜索来源、whois/证书/CNAME/品牌证据等，可审计）"),
+		}, "targets"),
+		func(_ context.Context, in json.RawMessage) (string, error) {
+			if !t.multiTarget {
+				return toolErrorf("当前任务不是多目标模式,无需 set_targets"), nil
+			}
+			if t.declareTargets == nil {
+				return toolErrorf("set_targets 未启用"), nil
+			}
+			var a struct {
+				Targets    []string `json:"targets"`
+				Confidence float64  `json:"confidence"`
+				Reason     string   `json:"reason"`
+			}
+			_ = json.Unmarshal(in, &a)
+			if len(a.Targets) == 0 {
+				return toolErrorf("targets 不能为空"), nil
+			}
+			if a.Confidence <= 0 {
+				a.Confidence = 0.70 // 最低纳入阈值；模型未显式给出时不放行任何更低置信度的声明
+			}
+			if a.Confidence > 1 {
+				return toolErrorf("confidence 必须在 0~1 之间"), nil
+			}
+			if a.Confidence < 0.70 {
+				return toolErrorf(fmt.Sprintf("归属置信度 %.2f < 0.70：先补充归属证据（根域/网段/CNAME/品牌/搜索来源）再声明目标；低置信候选只应登记为资产/线索", a.Confidence)), nil
+			}
+			n, err := t.declareTargets(a.Targets, a.Confidence, a.Reason)
+			if err != nil {
+				return toolErrorf("set_targets 失败: " + err.Error()), nil
+			}
+			return toolText(fmt.Sprintf("目标集已确定并登记测试范围,补充建立 %d 条目标 goal", n)), nil
+		})
+}
+
+// closeTargetTool 把一个多目标任务里确证不可达的目标关闭,避免任务卡到超时。
+func (t *ToolSet) closeTargetTool() einotool.BaseTool {
+	return t.writeExpTool("close_target",
+		"【仅多目标任务】把某个目标标记为【不可达并关闭】——只在经充分尝试确证无法达成(无漏洞 / 目标下线 / 被永久阻断)时使用,避免任务永远达不到「全部目标达成」而卡到超时。必须写清 reason(已尝试的打法与证据)。关闭后该目标不再计入收官条件。\n"+
+			"**confidence(必填,收口分级)**:observed=穷尽确认不可达(该面端点已全列、所有已知手法都试过)——可关闭;inferred=预算/熔断/单点受阻(可能只是 IP 封禁/预算耗尽,换出口/换方法可能可破)——**应传 inferred 并把它当「暂停」而非真正废弃**。系统会给 abandoned 挂留痕 fact 供审计。",
+		obj(map[string]any{
+			"goal_id":    idp("要关闭的目标节点 id"),
+			"reason":     str("为什么判定该目标不可达(已尝试的打法 + 证据;必填)"),
+			"confidence": str("observed(穷尽确认不可达) / inferred(预算/熔断/单点受阻,暂停而非废弃)"),
+		}, "goal_id", "reason", "confidence"),
+		func(_ context.Context, in json.RawMessage) (string, error) {
+			if !t.multiTarget {
+				return toolErrorf("close_target 仅用于多目标任务"), nil
+			}
+			var a struct {
+				GoalID     json.RawMessage `json:"goal_id"`
+				Reason     string          `json:"reason"`
+				Confidence string          `json:"confidence"`
+			}
+			_ = json.Unmarshal(in, &a)
+			goal := pid(a.GoalID)
+			if goal == 0 || strings.TrimSpace(a.Reason) == "" {
+				return toolErrorf("goal_id 与 reason 必填"), nil
+			}
+			conf := strings.ToLower(strings.TrimSpace(a.Confidence))
+			if conf != "observed" && conf != "inferred" {
+				conf = "observed"
+			}
+			n, err := t.ts.GetNode(goal)
+			if err != nil || n == nil || n.Kind != db.KindGoal {
+				return toolErrorf("goal_id 必须是本任务的目标节点"), nil
+			}
+			factID, err := t.ts.MarkGoalAbandonedWithReason(goal, a.Reason, t.worker, conf)
+			if err != nil {
+				return toolErrorf("关闭目标失败: " + err.Error()), nil
+			}
+			// inferred = 暂停,不是收敛:预算/熔断/单点受阻时换出口/换方法可能可破,
+			// 不应因一次受阻就把目标废弃掉。observed(穷尽确认)才进入收敛判定。
+			if conf == "inferred" {
+				return toolText(fmt.Sprintf("目标 #%d 已标记 inferred（暂停，非废弃）：预算/熔断/单点受阻，换出口或换方法后应重试而非放弃（留痕 fact #%d）", goal, factID)), nil
+			}
+			// 收敛闸门:abandoned 是"该目标停止推进",不单独触发任务完成;且即便所有
+			// 目标都 closed,覆盖度不达标也不允许收尾(半途而终闸门)。
+			if block := t.convergenceBlocked(); block != "" {
+				return toolText(fmt.Sprintf("目标 #%d 已标记不可达（留痕 fact #%d）；但收敛闸门拦下任务收尾：%s", goal, factID, block)), nil
+			}
+			if goals, err := t.ts.ListByKind(db.KindGoal, 1000); err == nil && len(goals) > 0 {
+				open := 0
+				for _, g := range goals {
+					if g.State != "met" && g.State != "abandoned" {
+						open++
+					}
+				}
+				metOnly := true
+				for _, g := range goals {
+					if g.State != "met" {
+						metOnly = false
+						break
+					}
+				}
+				if open == 0 && metOnly {
+					t.GoalMet = true
+					t.Reason = "所有目标均已达成"
+					return toolText("目标已关闭；全部目标已达成，任务完成"), nil
+				}
+			}
+			return toolText(fmt.Sprintf("目标已关闭（留痕 fact #%d）", factID)), nil
+		})
+}
+
 func (t *ToolSet) proveGoal() einotool.BaseTool {
 	return t.writeExpTool("prove_goal", "当你判断某个发现/事实证明了某个目标达成时调用：把证据节点连到目标节点，并标记目标 met。",
 		obj(map[string]any{
@@ -1232,6 +1413,16 @@ func (t *ToolSet) proveGoal() einotool.BaseTool {
 			if evidenceNode.Kind == db.KindFact && factConfidenceOf(evidenceNode) == FactConfidenceInferred {
 				return toolErrorf(fmt.Sprintf("证据事实 %d 仍是 inferred(待复核)，不能作为目标达成证据；先用成熟工具复核该结论并 confirm_fact 升级为 confirmed 后再 prove_goal", ev)), nil
 			}
+			// 多目标模式:只接受逐目标 goal(带 payload.target)。聚合目标(无 target)不能用来
+			// 收官——目标集未定时应先 set_targets,否则单点成功会提前完成任务。
+			if t.multiTarget && goalTargetOf(goalNode) == "" {
+				return toolErrorf("多目标模式：该目标未归属任何目标。请先确定目标集（侦察后调 set_targets），再针对每个目标分别 prove_goal；不要用聚合目标收官"), nil
+			}
+			// 多目标强校验:goal 若归属某个目标(payload.target),证据必须锚定到该目标,
+			// 防止拿 A 域的证据去证明 B 域的目标(payload 由 goals 拆解器逐目标写入)。
+			if target := goalTargetOf(goalNode); target != "" && !t.evidenceMatchesTarget(evidenceNode, target) {
+				return toolErrorf(fmt.Sprintf("目标 %d 要求证据锚定到目标 %q：该证据未关联该目标的资产/内容，不能作为它的达成证据；请提供针对该目标的 finding/fact（或先在报告里锚定该目标资产）", goal, target)), nil
+			}
 			if err := t.verifyGoal(goalNode, evidenceNode); err != nil {
 				return toolErrorf("prove_goal rejected by verifier: " + err.Error()), nil
 			}
@@ -1250,6 +1441,10 @@ func (t *ToolSet) proveGoal() einotool.BaseTool {
 					}
 				}
 				if allMet {
+					// 覆盖度闸门:即便全部 met,范围内资产覆盖不达标也不收尾。
+					if block := t.convergenceBlocked(); block != "" {
+						return toolText(fmt.Sprintf("goal %d marked met；但收敛闸门拦下任务收尾：%s", goal, block)), nil
+					}
 					t.GoalMet = true
 					t.Reason = fmt.Sprintf("所有 %d 个目标均已 met（最后由 goal %d 触发）", len(goals), goal)
 					if t.worker == "planner" {
@@ -1278,13 +1473,143 @@ func (t *ToolSet) goalMet() einotool.BaseTool {
 			if err != nil || !met {
 				return toolErrorf("goal_met rejected: prove every goal with evidence first"), nil
 			}
+			// 代码级兜底：goal_met 是绕过逐个 prove_goal 的全局收官，不能凭一句话把
+			// 未达成目标盖章。只要还有未 met 的目标就拒绝，逼模型先 prove_goal。
+			goals, _ := t.ts.ListByKind(db.KindGoal, 1000)
+			var unmet []string
+			for _, g := range goals {
+				if g.State == "met" {
+					continue
+				}
+				// 收敛语义:abandoned 只是"停止推进",不等于目标达成;整体收官只以
+				// 全部 met 为准。
+				var p struct {
+					Text string `json:"text"`
+				}
+				_ = json.Unmarshal(g.Payload, &p)
+				label := strings.TrimSpace(p.Text)
+				if label == "" {
+					label = g.State
+				}
+				unmet = append(unmet, fmt.Sprintf("#%d %s(%s)", g.ID, label, g.State))
+				if len(unmet) >= 5 {
+					break
+				}
+			}
+			if len(unmet) > 0 {
+				return toolErrorf(fmt.Sprintf("仍有未达成目标：%s；请先用 prove_goal 逐个证明，全部 met 后才能整体收官（abandoned 只是停止推进，不是达成）", strings.Join(unmet, "；"))), nil
+			}
+			// 覆盖度闸门:全部 met 但范围内资产覆盖不达标,也不允许收官。
+			if block := t.convergenceBlocked(); block != "" {
+				return toolErrorf("全部目标已达成，但收敛闸门拦下收官：" + block), nil
+			}
 			t.GoalMet = true
 			t.Reason = a.Reason
 			if t.worker == "planner" {
 				_ = adk.SetToolReturnDirectly(ctx)
 			}
-			return toolText("acknowledged: goal marked met"), nil
+			return toolText("acknowledged: all goals met, task completed"), nil
 		})
+}
+
+// --- convergence (多目标收敛闸门) ---
+
+// convergenceCoverageMin 是收敛前的覆盖度门槛(百分比)。「所有目标已达成」后,若任务
+// 范围内资产覆盖度仍低于该阈值,说明大量范围内资产未测——此时即使 goals 全部
+// met/abandoned 也不允许收尾(半途而终闸门)。
+// 仅当资产覆盖度功能开启、范围已锚定、分母>0 时该闸门才生效;未启用/未锚定不阻塞
+// (保持既有行为,避免误伤无覆盖度语义的任务)。
+const convergenceCoverageMin = 90
+
+// convergenceBlocked 检查收敛闸门:返回非空字符串表示「不允许收敛」的原因,空串=可收敛。
+// 目前只有覆盖度门槛;将来可加「无高危未测资产」等判据。
+// 覆盖度功能关闭 / 范围未锚定(分母=0) / as 缺失 → 返回空串(不阻塞,维持既有行为)。
+func (t *ToolSet) convergenceBlocked() string {
+	if t == nil || t.as == nil || t.ts == nil || t.taskID <= 0 {
+		return ""
+	}
+	cov, err := t.as.TaskCoverageWithSources(t.taskID)
+	if err != nil {
+		return ""
+	}
+	if cov == nil || cov.Denominator <= 0 {
+		return "" // 范围未锚定,无覆盖度语义
+	}
+	if cov.Pct != nil && *cov.Pct >= convergenceCoverageMin {
+		return ""
+	}
+	// 覆盖度未达门槛:检查是否还有未测资产(分母>0 但测试很少)。
+	pct := 0.0
+	if cov.Pct != nil {
+		pct = *cov.Pct
+	}
+	return fmt.Sprintf("范围内资产覆盖度 %.0f%%（%d/%d）低于收敛门槛 %d%%：还有大量范围内资产未测，不允许仅凭目标终态收尾。请继续派意图覆盖未测资产，或先确认它们确实不需测（如已确认与已测资产同指纹/同族、或属误入范围的线索）。", pct, cov.Tested, cov.Denominator, convergenceCoverageMin)
+}
+
+// goalTargetOf 读取 goal payload 里的 target(多目标模式由 goals 拆解器写入)。
+func goalTargetOf(n *db.Node) string {
+	if n == nil {
+		return ""
+	}
+	var p struct {
+		Target string `json:"target"`
+	}
+	_ = json.Unmarshal(n.Payload, &p)
+	return strings.TrimSpace(p.Target)
+}
+
+// evidenceMatchesTarget 判断证据是否锚定到目标:优先按证据关联的资产判定(域名/根域名/IP
+// 相等,或资产域名是目标的子域);证据无资产信息时退回文本包含目标(大小写不敏感)。
+func (t *ToolSet) evidenceMatchesTarget(ev *db.Node, target string) bool {
+	target = strings.ToLower(strings.TrimSpace(target))
+	if target == "" || ev == nil {
+		return true
+	}
+	ids := t.evidenceAssetIDs(ev)
+	if len(ids) > 0 && t.as != nil {
+		if assets, err := t.as.GetByIDs(ids); err == nil {
+			for _, a := range assets {
+				if assetMatchesTarget(a, target) {
+					return true
+				}
+			}
+		}
+	}
+	return strings.Contains(strings.ToLower(string(ev.Payload)), target)
+}
+
+// evidenceAssetIDs 取证据关联的资产 id:漏洞节点查 findings.asset_ids;事实节点读 payload。
+func (t *ToolSet) evidenceAssetIDs(ev *db.Node) []int64 {
+	if ev.Kind == db.KindFinding && t.as != nil {
+		if ids, err := t.as.FindingAssetIDsByNodeID(ev.ID); err == nil {
+			return ids
+		}
+		return nil
+	}
+	var p struct {
+		AssetIDs []int64 `json:"asset_ids"`
+	}
+	_ = json.Unmarshal(ev.Payload, &p)
+	return p.AssetIDs
+}
+
+func assetMatchesTarget(a *db.Asset, target string) bool {
+	if a == nil {
+		return false
+	}
+	if strings.EqualFold(a.Domain, target) || strings.EqualFold(a.RootDomain, target) || strings.EqualFold(a.IP, target) {
+		return true
+	}
+	if d := strings.ToLower(a.Domain); d != "" && strings.HasSuffix(d, "."+target) {
+		return true
+	}
+	for _, b := range a.BoundDomains {
+		bl := strings.ToLower(strings.TrimSpace(b))
+		if bl == target || strings.HasSuffix(bl, "."+target) {
+			return true
+		}
+	}
+	return false
 }
 
 // --- worker write tools ---
@@ -1504,6 +1829,11 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, string
 		if err != nil || node == nil || node.Kind != db.KindIntent {
 			return 0, "", fmt.Errorf("intent_id 必须是本任务的意图（关联任务意图只读）")
 		}
+		// 继承意图的目标归属:多目标任务里 facts 必须能按目标归类,否则规划者只能
+		// 通过意图血缘间接推断,跨目标时极易误用。
+		if tg := intentTargetOf(node.Payload); tg != "" {
+			payload["target"] = tg
+		}
 	}
 	// a fact is its OWN node kind (distinct from a vuln finding).
 	id, err := t.ts.AddNode(db.KindFact, payload, 5, "confirmed", t.worker, pidList(it.AssetIDs))
@@ -1528,11 +1858,11 @@ func (t *ToolSet) recordFact() einotool.BaseTool {
 		"  · 系统规则：文本含\"不可用/被封/无响应/不存在/不支持/blocked/unreachable\"等阴性结论特征时，observed 会被【自动降为 inferred】并在返回里提示；之后你用成熟工具/直接证据复核坐实了，再调 confirm_fact 升级为 confirmed。"+
 		"★**失败模式全局收敛（chain_dead）**：当你在某目标上验证某条攻击链已**穷尽且走不通**（如\"Laravel 应用 docroot 泄露但无 DB 密码 / MySQL 绑 127.0.0.1 / 目标表不存在\"），且这属于【对某一类目标的常见死法】时，把本事实标 chain_dead=true——它会让规划者后续对【同族目标】自动跳过这条链，避免一台台重复空转。chain_scope：global（默认，所有同族目标都跳过）/ family（仅同技术栈/同类资产跳过）。 chain_desc 用一句话描述该链适用面（如\"Laravel+绑本地DB 收割站\"）。**只有手段已穷尽、直接看到才可标 chain_dead**（证据弱时系统会强制升为 observed 仍不算封死）；单个目标偶发受阻不是死链，不要乱标。",
 		obj(map[string]any{
-			"facts":      map[string]any{"type": "array", "description": "【有多条不同结论时用】事实数组，元素字段同下方顶层字段（summary/detail/evidence/confidence/intent_id/asset_ids）；省略 intent_id 则用顶层 intent_id。返回 ids 与本数组等长、同序。", "items": map[string]any{"type": "object"}},
-			"summary":    str("对本次探索结论的【总结性一句话】（是对 detail 的概括）"),
-			"intent_id":  idp("产生本事实的意图 id（你领到的意图；批量时作为各条默认）"),
-			"detail":     str("本事实的相关细节：把这次探索的多个观察事实都写进这里"),
-			"evidence":   str("【一行】关键证据：命令 + 最能证明结论的那一两行输出。务必简洁，不要粘大段输出（细节放 detail）。"),
+			"facts":       map[string]any{"type": "array", "description": "【有多条不同结论时用】事实数组，元素字段同下方顶层字段（summary/detail/evidence/confidence/intent_id/asset_ids）；省略 intent_id 则用顶层 intent_id。返回 ids 与本数组等长、同序。", "items": map[string]any{"type": "object"}},
+			"summary":     str("对本次探索结论的【总结性一句话】（是对 detail 的概括）"),
+			"intent_id":   idp("产生本事实的意图 id（你领到的意图；批量时作为各条默认）"),
+			"detail":      str("本事实的相关细节：把这次探索的多个观察事实都写进这里"),
+			"evidence":    str("【一行】关键证据：命令 + 最能证明结论的那一两行输出。务必简洁，不要粘大段输出（细节放 detail）。"),
 			"confidence":  str("observed（输出里直接看到）| inferred（据现象推断/间接证据/自研工具阴性结论）| confirmed（一般由 confirm_fact 复核升级，勿直接自标）。否定结论务必如实标注。"),
 			"asset_ids":   map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "相关资产 id（可选，0/1/多个）：该事实涉及哪些资产"},
 			"chain_dead":  map[string]any{"type": "boolean", "description": "（可选）标记该攻击链对某类目标已穷尽走不通，供规划者跨目标收敛跳过同链；默认 false。只有手段已穷尽、直接看到才可标 true。"},
@@ -2279,7 +2609,7 @@ func (t *ToolSet) PlannerTools() []einotool.BaseTool {
 		t.graphOverview(), t.listFindings(), t.listFacts(), t.nodeDetail(),
 		// cold-digest §6.1: restore folded cold nodes (digest body → members → detail).
 		t.expandDigest(),
-		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.listGoals(), t.addIntent(), t.proveGoal(), t.goalMet(),
+		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.listGoals(), t.setTargetsTool(), t.closeTargetTool(), t.addIntent(), t.proveGoal(), t.goalMet(),
 		t.killWorkTool(), t.steerWorkTool(),
 		// report_finding：规划态势研判时若自身已确证漏洞，可直接登记（与 worker 同工具）。
 		t.addFinding(),

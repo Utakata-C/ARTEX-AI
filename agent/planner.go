@@ -9,10 +9,10 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/cloudwego/eino/components/model"
 	"github.com/jaykwok/artex/db"
 	"github.com/jaykwok/artex/intercept"
 	"github.com/jaykwok/artex/internal/einoruntime/runner"
-	"github.com/cloudwego/eino/components/model"
 )
 
 // Planner is the event-driven LLM planner (docs §4.3): each time the asset or
@@ -20,13 +20,20 @@ import (
 // assets, judges whether the task goal is met, and emits 0..N exploration intents
 // into the frontier. It is the sole intent generator.
 type Planner struct {
-	findingRecorder   FindingRecorder
-	prov              model.ToolCallingChatModel
-	window            int
-	windowFn          func() int
-	maxTurns          int
-	killWork          func(intentID int64) error
-	steerWork         func(intentID int64, msg string) error
+	findingRecorder FindingRecorder
+	prov            model.ToolCallingChatModel
+	window          int
+	windowFn        func() int
+	maxTurns        int
+	killWork        func(intentID int64) error
+	steerWork       func(intentID int64, msg string) error
+	// multiTargetFn reports whether the task is multi-target (one goal per target).
+	// declareTargets backs the set_targets tool (declared after reconnaissance).
+	multiTargetFn func(taskID int64) bool
+	// targetsFn returns the task's authoritative multi-target list (root-grouped).
+	// Read per Plan so set_targets declarations show up immediately.
+	targetsFn         func(taskID int64) []string
+	declareTargets    func(taskID int64, raw []string, confidence float64, reason string) (int, error)
 	proxyAddr         string
 	proxyCACert       string
 	webSearch         WebSearchOpts
@@ -57,6 +64,27 @@ func (p *Planner) SetConstraintInject(fn func() bool)                     { p.in
 func (p *Planner) wantConstraints() bool                                  { return p.injectConstraints == nil || p.injectConstraints() }
 func (p *Planner) SetKillWork(fn func(intentID int64) error)              { p.killWork = fn }
 func (p *Planner) SetSteerWork(fn func(intentID int64, msg string) error) { p.steerWork = fn }
+
+// SetMultiTargetResolver wires the per-task multi-target flag (one goal per target;
+// single-target success must not complete the task).
+func (p *Planner) SetMultiTargetResolver(fn func(taskID int64) bool) { p.multiTargetFn = fn }
+
+// SetTaskTargetsResolver wires the per-task target list (multi-target mode). Used
+// for per-target intent attribution and the multi_target overview block.
+func (p *Planner) SetTaskTargetsResolver(fn func(taskID int64) []string) { p.targetsFn = fn }
+
+func (p *Planner) targetsForTask(taskID int64) []string {
+	if p.targetsFn == nil {
+		return nil
+	}
+	return p.targetsFn(taskID)
+}
+
+// SetDeclareTargets wires the set_targets backend (declared after reconnaissance
+// when the task was created without an explicit target list, e.g. FOFA-driven).
+func (p *Planner) SetDeclareTargets(fn func(taskID int64, raw []string, confidence float64, reason string) (int, error)) {
+	p.declareTargets = fn
+}
 
 func (p *Planner) maxTokens() int {
 	if p.maxTokensFn == nil {
@@ -259,6 +287,7 @@ const plannerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
 
 2. **判目标（核心职责）**：goals 字段已含目标与状态；对已被某发现/事实证明的未达成目标，调 prove_goal(goal_id, evidence_id, reason) 标 met。**当你标记的恰是最后一个未完成目标时，系统自动判定整个任务完成**——收官只由逐个 prove_goal 驱动，没有别的"一键完成"手段。
    - ⚠️ **量化验收核对（严禁提前盖章）**：目标含可量化条件（覆盖度达 X%、拿 N 个 flag、获得某权限）时，prove_goal 前【必须】核对上方 graph_overview 的实测值（coverage.pct、findings_total 计数等）：未达标就【禁止】prove_goal，改派意图补差；不得以"大体达成/核心已拿下"为由提前标 met。例：要求覆盖度 100% 而实测 coverage.pct=40% → 未达成，继续派补测意图。
+   - **多目标任务**：若目标是按目标（域名/IP）分组的多条独立 goal（文本形如「<目标>：<结果>」，且带有各自的目标归属），则【每个目标都必须各自达成】：其中某一个目标已突破【不算】整体完成，必须继续推进其余未 met 的目标，直到全部目标都 met 才收官。不要因为"已经拿下了一个 RCE"就停止对其他目标的探索与派意图。**这些目标默认彼此无关（通常来自不同企业），各自为战**：不得跨目标共享凭据/结论、不得把 A 的发现当 B 的前提、不得生成跨目标组合链；态势里有 multi_target.focus 时，本轮只推进焦点目标，它 met/关闭后才切下一个。**若目标集尚未确定**（还没有按目标分组的 goal，例如只给了搜索引擎 key 要自行搜资产）：先完成侦察、确定主目标后调用 **set_targets** 声明（系统会自动按根域名归并成逐目标 goal，并为每个目标登记测试范围）。**只声明归属置信度 ≥70% 的目标**：低置信候选只登记为资产/线索，不纳入测试范围；「set_targets」的 confidence 参数低于 0.70 会被拒绝。某个目标经充分尝试确证不可达（无漏洞/目标下线/被永久阻断）时，用 **close_target** 带证据关闭它，避免任务永远达不到"全部达成"而卡到超时。
 
 3. **（可选，仅开局、极轻量）探测理解**：仅当图里几乎还没有 fact（recent_facts 基本为空、任务刚开始）、仅凭态势无法把初始意图说具体时，才用 Bash 等对目标做极少量、只读的探测（如 1–2 次 curl 看首页/指纹）。**唯一合法产物是一句更精准的意图描述**——绝不是漏洞的发现/验证/利用，也不是端点/目录/参数的枚举结果（那些是 worker 的活，写成意图派下去）。三条硬边界：
    - 图里已有 worker 产出的 fact（facts>0 / recent_facts 非空）→【禁止】再自己探测，一切判断基于已有 fact，本轮产物只能是"派新意图"或"结束"；想深挖某线索 → 派意图让 worker 去查，不是自己 curl。
@@ -299,6 +328,16 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	}
 	tsx.SetTaskID(taskID)
 	tsx.SetCoverageEnabled(as == nil || as.CoverageEnabled(taskID))
+	multiTarget := p.multiTargetFn != nil && p.multiTargetFn(taskID)
+	tsx.SetMultiTarget(multiTarget)
+	if multiTarget {
+		tsx.SetTaskTargets(p.targetsForTask(taskID))
+	}
+	if p.declareTargets != nil {
+		tsx.SetDeclareTargets(func(raw []string, confidence float64, reason string) (int, error) {
+			return p.declareTargets(taskID, raw, confidence, reason)
+		})
+	}
 	tsx.killWork = p.killWork
 	tsx.steerWork = p.steerWork
 	if origin, _ := ts.OriginFactID(); origin > 0 {
@@ -327,6 +366,11 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	}
 
 	sysBody := plannerSystem(ctx, goal, p.workDir, taskDir)
+	if multiTarget {
+		// 多目标任务:目标之间默认无关联(通常来自不同企业),必须各自为战。
+		// 代码固定尾,DB 正文改不掉。
+		sysBody += multiTargetIsolationRule + multiTargetFocusRule
+	}
 	if p.wantConstraints() {
 		sysBody += constraintBlock(ts)
 	}

@@ -2,8 +2,10 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"sort"
 	"strconv"
 	"strings"
@@ -385,19 +387,32 @@ func (s *Server) createGoals(ctx context.Context, t *Task, emit func(db.Activity
 		as = s.m.Assets()
 	}
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	// 多目标任务:从任务行读创建时填的权威目标清单;读不到/非 multi 退回单目标。
+	targetMode, rawTargets := "single", []string(nil)
+	if s.m != nil && s.m.pg != nil {
+		if pgTask, err := s.m.pg.GetTask(taskID); err == nil && pgTask != nil {
+			targetMode = db.NormalizeTargetMode(pgTask.TargetMode)
+			rawTargets = db.NormalizeTargets(pgTask.Targets)
+		}
+	}
+	// goal 粒度按根域归并（同一企业的多个子域 = 一个目标），但范围登记保留用户
+	// 提交的原始粒度（子域仍精确），避免把授权边界放宽到整个根域。
+	targets := db.GroupTargetsByRoot(rawTargets)
+	multiMode := targetMode == "multi"
 	s.engine.BeginLLMCall(t.ID)
 	goalRuntime := s.agentsForTask(t).runtime
-	decomposed := agent.DecomposeGoalsWithProvider(agent.WithRuntimeHooks(ctx, s.agentHooks), goalRuntime, s.m.dir, t.Goal, t.Description, as, t.Store, taskID, goalRuntime.nonStreaming(), goalRuntime.maxTokens(), emit)
+	decomposed := agent.DecomposeGoalsWithProvider(agent.WithRuntimeHooks(ctx, s.agentHooks), goalRuntime, s.m.dir, t.Goal, t.Description, as, t.Store, taskID, targets, multiMode, goalRuntime.nonStreaming(), goalRuntime.maxTokens(), emit)
 	s.engine.EndLLMCall(t.ID)
 	for _, g := range decomposed {
 		if strings.TrimSpace(g.Text) != "" {
 			specs = append(specs, goalSpec{Text: g.Text, VulnClass: g.VulnClass})
 		}
 	}
-	if len(specs) == 0 {
+	if len(specs) == 0 && !multiMode {
 		// No decomposed goals (LLM error / no provider): use the raw task goal verbatim
 		// as a single goal so the task still has something to judge against. This is the
 		// only path that writes here — decomposed goals are already persisted by the tool.
+		// 多目标模式跳过此回退:下面的逐目标展开会为每个目标各建一条 goal。
 		if g := strings.TrimSpace(t.Goal); g != "" {
 			log.Printf("[goals] task %s: LLM 目标拆解无产出，回退为「原始目标作为单目标」", t.ID)
 			origin, _ := t.Store.OriginFactID()
@@ -408,5 +423,259 @@ func (s *Server) createGoals(ctx context.Context, t *Task, emit func(db.Activity
 			specs = []goalSpec{{Text: g}}
 		}
 	}
+	if multiMode {
+		if len(targets) > 0 {
+			// 范围登记用用户提交的原始粒度（子域保持精确），再由归并后的目标建 goal。
+			if taskID > 0 {
+				s.ensureTargetScopes(taskID, rawTargets, "manual", "任务创建时声明的目标清单")
+			}
+			// 逐目标展开:LLM 已按目标拆的会被打上 target 标记;缺失的目标用原始目标补齐,
+			// 保证每个目标都有独立 goal —— 于是「全部 goal 都 met 才收官」天然等于
+			// 「每个目标都各自达成」,单域成功不再触发整体完成。
+			specs = s.expandMultiTargetGoals(t, targets, specs)
+		} else {
+			// 目标清单未提供:从拆解器写出的「<目标>：<结果>」里抽取目标并打标;
+			// 抽不出(FOFA 等侦察后才知道目标)就留空,等 set_targets 声明。
+			s.deriveAndStampTargets(t)
+		}
+	}
 	return specs
+}
+
+// ensureTargetScopes 把一批用户/Agent 声明的目标登记为 task_scope（授权边界 +
+// 覆盖度分母）。kind 由 InferScopeKind 按目标原样推断：裸根域→root_domain（覆盖子域），
+// 带子域→subdomain（精确），IP/CIDR 原样。已存在的行由唯一索引幂等忽略。
+func (s *Server) ensureTargetScopes(taskID int64, targets []string, source, reason string) {
+	if s == nil || s.m == nil || taskID <= 0 {
+		return
+	}
+	as := s.m.Assets()
+	if as == nil {
+		return
+	}
+	for _, raw := range db.NormalizeTargets(targets) {
+		kind, value, ok := db.InferScopeKind(raw)
+		if !ok {
+			log.Printf("[scope] task %d 目标 %q 无法识别为域名/IP/CIDR，跳过范围登记", taskID, raw)
+			continue
+		}
+		if _, err := as.AddAgentScope(taskID, kind, value, strings.TrimSpace(reason), source); err != nil {
+			log.Printf("[scope] task %d 登记目标 %s=%s 失败: %v", taskID, kind, value, err)
+		}
+	}
+}
+
+// deriveAndStampTargets 从已写出的 goal 文本里抽取目标(「<目标>：<结果>」的前缀),
+// 按根域名归并后给每条 goal 打 payload.target。抽不出就让目标集保持为空。
+func (s *Server) deriveAndStampTargets(t *Task) {
+	if t == nil || t.Store == nil {
+		return
+	}
+	nodes, _ := t.Store.ListByKind(db.KindGoal, 10000)
+	var raw []string
+	for _, n := range nodes {
+		var p struct {
+			Text string `json:"text"`
+		}
+		_ = json.Unmarshal(n.Payload, &p)
+		if pre := targetPrefix(p.Text); pre != "" {
+			raw = append(raw, pre)
+		}
+	}
+	targets := db.GroupTargetsByRoot(raw)
+	for _, n := range nodes {
+		var p struct {
+			Text string `json:"text"`
+		}
+		_ = json.Unmarshal(n.Payload, &p)
+		if m := matchDeclaredTarget(p.Text, targets); m != "" {
+			_ = t.Store.SetNodePayloadField(n.ID, "target", m)
+		}
+	}
+}
+
+// targetPrefix 取「<目标>：<结果>」里的目标部分;不像主机名(含空格/无点)时返回空。
+func targetPrefix(text string) string {
+	for _, sep := range []string{"：", ":"} {
+		if i := strings.Index(text, sep); i > 0 {
+			v := strings.TrimSpace(text[:i])
+			if v == "" || strings.ContainsAny(v, " \t") {
+				return ""
+			}
+			if net.ParseIP(v) != nil || strings.Contains(v, ".") {
+				return v
+			}
+			return ""
+		}
+	}
+	return ""
+}
+
+// taskMultiTarget 报告某任务是否为多目标模式(planner 工具集据此启用逐目标门禁)。
+func (s *Server) taskMultiTarget(taskID int64) bool {
+	if taskID <= 0 || s.m == nil || s.m.pg == nil {
+		return false
+	}
+	t, err := s.m.pg.GetTask(taskID)
+	if err != nil || t == nil {
+		return false
+	}
+	return db.NormalizeTargetMode(t.TargetMode) == "multi"
+}
+
+// taskTargets 返回多目标任务的权威目标清单（按根域归并，保持用户提交顺序）。
+// 非多目标任务 / 目标集尚未声明时返回 nil。
+func (s *Server) taskTargets(taskID int64) []string {
+	if taskID <= 0 || s.m == nil || s.m.pg == nil {
+		return nil
+	}
+	t, err := s.m.pg.GetTask(taskID)
+	if err != nil || t == nil {
+		return nil
+	}
+	if db.NormalizeTargetMode(t.TargetMode) != "multi" {
+		return nil
+	}
+	return db.GroupTargetsByRoot(t.Targets)
+}
+
+// declareTargets 是 set_targets 工具的后端:按根域名归并 → 写回任务 targets →
+// 为尚未覆盖的目标补建逐目标 goal → 为每个目标登记测试范围（授权边界）。
+// confidence < 0.70 直接拒绝：侦察可以放宽，纳入测试必须收紧。
+func (s *Server) declareTargets(taskID int64, raw []string, confidence float64, reason string) (int, error) {
+	if s.m == nil || s.m.pg == nil {
+		return 0, fmt.Errorf("数据库不可用")
+	}
+	if confidence <= 0 {
+		confidence = 0.70
+	}
+	if confidence < 0.70 {
+		return 0, fmt.Errorf("归属置信度 %.2f < 0.70，先补充归属证据再声明目标", confidence)
+	}
+	dt, err := s.m.pg.GetTask(taskID)
+	if err != nil {
+		return 0, err
+	}
+	if dt == nil {
+		return 0, fmt.Errorf("任务 %d 不存在", taskID)
+	}
+	if db.NormalizeTargetMode(dt.TargetMode) != "multi" {
+		return 0, fmt.Errorf("当前任务不是多目标模式,无需 set_targets")
+	}
+	targets := db.GroupTargetsByRoot(raw)
+	if len(targets) == 0 {
+		return 0, fmt.Errorf("需要至少一个目标")
+	}
+	if err := s.m.pg.SetTaskTargets(taskID, targets); err != nil {
+		return 0, err
+	}
+	scopeReason := fmt.Sprintf("set_targets 置信度 %.2f", confidence)
+	if r := strings.TrimSpace(reason); r != "" {
+		scopeReason += "：" + r
+	}
+	s.ensureTargetScopes(taskID, targets, "agent", scopeReason)
+	mt, ok := s.m.Task(strconv.FormatInt(taskID, 10))
+	if !ok || mt.Store == nil {
+		return 0, nil
+	}
+	return s.expandTargetGoals(mt, targets), nil
+}
+
+// expandTargetGoals 为未被任何 goal 覆盖的目标补建 goal,并给已有 goal 打标。
+func (s *Server) expandTargetGoals(t *Task, targets []string) int {
+	if t == nil || t.Store == nil {
+		return 0
+	}
+	nodes, _ := t.Store.ListByKind(db.KindGoal, 10000)
+	covered := map[string]bool{}
+	for _, n := range nodes {
+		var p struct {
+			Text string `json:"text"`
+		}
+		_ = json.Unmarshal(n.Payload, &p)
+		if m := matchDeclaredTarget(p.Text, targets); m != "" {
+			covered[strings.ToLower(m)] = true
+			_ = t.Store.SetNodePayloadField(n.ID, "target", m)
+		}
+	}
+	rawGoal := strings.TrimSpace(t.Goal)
+	origin, _ := t.Store.OriginFactID()
+	created := 0
+	for _, tg := range targets {
+		if covered[strings.ToLower(tg)] {
+			continue
+		}
+		text := tg + "：" + rawGoal
+		id, err := t.Store.AddNode(db.KindGoal, map[string]any{"text": text, "target": tg}, 0, "open", "system", nil)
+		if err != nil || id == 0 {
+			continue
+		}
+		if origin > 0 {
+			_ = t.Store.Link(origin, db.RelSpawns, id)
+		}
+		created++
+	}
+	return created
+}
+
+// expandMultiTargetGoals 让多目标任务真正变成「每目标一份 goal」:
+//  1. 先给 LLM 已拆出的逐目标 goal 打上 payload.target(供 prove_goal 做证据归属强校验);
+//  2. 对没有任何 goal 覆盖的目标,用「目标：原始任务目标」补一条,避免漏目标。
+//
+// targets 是按根域归并后的目标（goal/规划粒度）。范围登记由调用方用用户提交的
+// 原始目标完成，避免把子域授权放宽成根域。
+//
+// 幂等:重复调用不会重复建 goal(已覆盖的目标跳过)。
+func (s *Server) expandMultiTargetGoals(t *Task, targets []string, specs []goalSpec) []goalSpec {
+	if t == nil || t.Store == nil {
+		return specs
+	}
+	targets = db.NormalizeTargets(targets)
+	if len(targets) == 0 {
+		return specs
+	}
+	// 用户建任务时给的权威目标清单已在 createGoals 按原始粒度登记范围；这里只建 goal。
+	nodes, _ := t.Store.ListByKind(db.KindGoal, 10000)
+	covered := map[string]bool{}
+	for _, n := range nodes {
+		var p struct {
+			Text string `json:"text"`
+		}
+		_ = json.Unmarshal(n.Payload, &p)
+		matched := matchDeclaredTarget(p.Text, targets)
+		if matched == "" {
+			continue
+		}
+		covered[strings.ToLower(matched)] = true
+		_ = t.Store.SetNodePayloadField(n.ID, "target", matched)
+	}
+	rawGoal := strings.TrimSpace(t.Goal)
+	origin, _ := t.Store.OriginFactID()
+	for _, tg := range targets {
+		if covered[strings.ToLower(tg)] {
+			continue
+		}
+		text := tg + "：" + rawGoal
+		id, err := t.Store.AddNode(db.KindGoal, map[string]any{"text": text, "target": tg}, 0, "open", "goals", nil)
+		if err != nil || id == 0 {
+			continue
+		}
+		if origin > 0 {
+			_ = t.Store.Link(origin, db.RelSpawns, id)
+		}
+		specs = append(specs, goalSpec{Text: text})
+	}
+	return specs
+}
+
+// matchDeclaredTarget 返回 text 里出现的目标(多个命中时取最长,让子域 xx2.com 优先于根域 com)。
+func matchDeclaredTarget(text string, targets []string) string {
+	lt := strings.ToLower(text)
+	best := ""
+	for _, tg := range targets {
+		if strings.Contains(lt, strings.ToLower(tg)) && len(tg) > len(best) {
+			best = tg
+		}
+	}
+	return best
 }

@@ -247,6 +247,10 @@ CREATE TABLE IF NOT EXISTS tasks (
     timeout_seconds INTEGER NOT NULL DEFAULT 0,
     plan_heartbeat_seconds INTEGER NOT NULL DEFAULT 300,
     coverage_enabled BOOLEAN NOT NULL DEFAULT true,
+    -- 多目标任务模式;补旧库见 db.go ensureColumn。single(默认)=常规单目标;
+    -- multi=targets 里每个目标(域名/IP)都必须各自达成最终结果。
+    target_mode TEXT NOT NULL DEFAULT 'single',
+    targets    JSON NOT NULL DEFAULT '[]',
     pinned_at      DATETIME,
     first_run_at   DATETIME,
     deadline_at    DATETIME,

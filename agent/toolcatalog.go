@@ -4,10 +4,10 @@ import (
 	"context"
 	"encoding/json"
 
-	einomodel "github.com/jaykwok/artex/internal/einoruntime/model"
-	einotools "github.com/jaykwok/artex/internal/einoruntime/tools"
 	einotool "github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
+	einomodel "github.com/jaykwok/artex/internal/einoruntime/model"
+	einotools "github.com/jaykwok/artex/internal/einoruntime/tools"
 )
 
 // ToolSeed 是一个内置工具的可播种快照：key 即工具名称（与 handler 死绑，UI 只读），
@@ -61,13 +61,13 @@ func builtinToolsByAgent() map[string][]einotool.BaseTool {
 	return map[string][]einotool.BaseTool{
 		"mainagent": ts.MainAgentTools(),
 		// cancel_intent 不在 PlannerTools()(tools.go)里——它是 planner 装配层
-	// (capFrontierTools)追加的工具;seed 这里补上,DB 绑定才覆盖 planner,
-	// 运行时 ToolResolve 才不会把它从 planner 的工具列表里丢掉。
-	"planner":   append(ts.PlannerTools(), ts.cancelIntentTool()),
-		"worker":    ts.WorkerTools(),
-		"goals":     {ts.setGoals(), ts.setConstraints()},
-		"auto":      {ts.addFinding(), ts.insertAssets(), ts.addCompanyScope(), ts.listAssets(), ts.listCompanies()},
-		"pentest":   {ts.listAssets(), ts.insertAssets(), ts.addFinding(), ts.listFindings(), ts.listCompanies(), ts.httpRequest(), ts.portScan(), ts.fileQuery(), ts.jsExtract(), ts.dnsLookup()},
+		// (capFrontierTools)追加的工具;seed 这里补上,DB 绑定才覆盖 planner,
+		// 运行时 ToolResolve 才不会把它从 planner 的工具列表里丢掉。
+		"planner": append(ts.PlannerTools(), ts.cancelIntentTool()),
+		"worker":  ts.WorkerTools(),
+		"goals":   {ts.setGoals(), ts.setConstraints()},
+		"auto":    {ts.addFinding(), ts.insertAssets(), ts.addCompanyScope(), ts.listAssets(), ts.listCompanies()},
+		"pentest": {ts.listAssets(), ts.insertAssets(), ts.addFinding(), ts.listFindings(), ts.listCompanies(), ts.httpRequest(), ts.portScan(), ts.fileQuery(), ts.jsExtract(), ts.dnsLookup()},
 	}
 }
 

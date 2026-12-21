@@ -11,13 +11,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cloudwego/eino/components/model"
+	"github.com/cloudwego/eino/schema"
 	"github.com/jaykwok/artex/agent"
 	"github.com/jaykwok/artex/db"
 	"github.com/jaykwok/artex/internal/einoruntime/checkpoint"
 	einomodel "github.com/jaykwok/artex/internal/einoruntime/model"
 	"github.com/jaykwok/artex/llmrec"
-	"github.com/cloudwego/eino/components/model"
-	"github.com/cloudwego/eino/schema"
 )
 
 type taskAgentBundle struct {
@@ -555,6 +555,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	wk.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	wk.SetWebSearch(s.webSearchFor("worker"))
 	wk.SetConstraintInject(s.constraintInjectWorker)
+	wk.SetMultiTargetResolver(s.taskMultiTarget) // 多目标任务:意图留在所属目标内,禁止跨目标
 
 	pl := agent.NewPlanner(plannerRuntime, s.m.dir, plannerRuntime.CompactionWindow(), s.agentMaxTurns("planner"))
 	pl.SetHooks(s.agentHooks)
@@ -565,6 +566,9 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	pl.SetSupportsVision(plannerRuntime.supportsVision)
 	pl.SetKillWork(s.engine.KillWork)
 	pl.SetSteerWork(s.engine.SteerWork)
+	pl.SetMultiTargetResolver(s.taskMultiTarget) // 多目标模式:逐目标 goal + set_targets/close_target
+	pl.SetTaskTargetsResolver(s.taskTargets)     // 逐目标归属校验/焦点目标/隔离规则
+	pl.SetDeclareTargets(s.declareTargets)
 	pl.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	pl.SetWebSearch(s.webSearchFor("planner"))
 	pl.SetConstraintInject(s.constraintInjectPlanner)

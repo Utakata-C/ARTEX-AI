@@ -130,6 +130,14 @@ func (d *DB) applySchema() error {
 	if err = ensureColumn(tx, "tools", "prefer", "BOOLEAN NOT NULL DEFAULT false"); err != nil {
 		return fmt.Errorf("migrate tools.prefer: %w", err)
 	}
+	// tasks.target_mode/targets:多目标任务声明。single(默认)=常规单目标;
+	// multi=targets 里每个目标都必须各自达成最终结果。见 server/goals.go。
+	if err = ensureColumn(tx, "tasks", "target_mode", "TEXT NOT NULL DEFAULT 'single'"); err != nil {
+		return fmt.Errorf("migrate tasks.target_mode: %w", err)
+	}
+	if err = ensureColumn(tx, "tasks", "targets", "JSON NOT NULL DEFAULT '[]'"); err != nil {
+		return fmt.Errorf("migrate tasks.targets: %w", err)
+	}
 	if version > 0 && version < 3 {
 		if err = ensureColumn(tx, "llm_profiles", "supports_vision", "BOOLEAN NOT NULL DEFAULT true"); err != nil {
 			return fmt.Errorf("migrate SQLite v2->v3: %w", err)

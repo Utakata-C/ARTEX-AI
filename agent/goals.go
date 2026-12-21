@@ -6,12 +6,12 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/cloudwego/eino/components/model"
+	einotool "github.com/cloudwego/eino/components/tool"
 	"github.com/jaykwok/artex/db"
 	"github.com/jaykwok/artex/internal/einoruntime/middleware"
 	einomodel "github.com/jaykwok/artex/internal/einoruntime/model"
 	"github.com/jaykwok/artex/internal/einoruntime/runner"
-	"github.com/cloudwego/eino/components/model"
-	einotool "github.com/cloudwego/eino/components/tool"
 )
 
 // goalsDefaultTmpl is the built-in EDITABLE body (段 [A]) of the goals-decomposer
@@ -63,6 +63,35 @@ const goalsScopeTail = `
 - 若目标/描述中没有任何明确资产范围，则**不要**调用 add_task_scope。
 先用 add_task_scope 登记范围（如有），再调用 set_goals 提交目标。`
 
+// goalsMultiTail is appended when the task is in multi-target mode. It gives the
+// decomposer the authoritative target list and forces one goal PER target, so the
+// existing all-goals-met completion naturally means "every target achieved".
+const goalsMultiTail = `
+
+**多目标任务模式**
+本任务要求下列每一个目标都【各自】达成最终结果,一个目标的成功不代表整体完成:
+%s
+拆分要求:
+- 清单里的多个目标彼此【独立】（通常来自不同企业/不同租户），只是被一次性提交到同一个任务；不要把它们当成同一资产族，不要合并、不要互相引用、不要写跨目标的组合目标。
+- 为【每个目标】分别产出一条独立的最终目标(通常即「目标数」条;若存在多个相互独立的最终交付物,则按 目标×交付物 的组合拆分);
+- 每条目标文本写成「<目标>：<最终结果>」,**开头必须是上面清单里该目标的原样写法**,系统据此把目标归属到对应域名/IP;
+- 同时为清单里的【每个目标】分别调用 add_task_scope：子域名保持 subdomain 精确，IP 用 ip；不要把清单里的子域合并成根域；
+- 不要把多个目标合并成一条,也不要只输出一个聚合目标。`
+
+// goalsMultiAutoTail is used when the task is multi-target but NO explicit target
+// list was provided: let the decomposer lift targets from the description; if the
+// description names none (e.g. "use this FOFA key to find assets"), write NOTHING
+// — the target set is declared after reconnaissance via the set_targets tool.
+const goalsMultiAutoTail = `
+
+**多目标任务模式（目标集未显式提供）**
+请从「任务目标 / 任务描述」中识别出每个**目标**（域名 / IP），并按根域名归并（同一根域下的子域算一个目标），为每个目标各生成一条独立目标，文本写成「<目标>：<最终结果>」。
+- 描述里确有多个明确目标 → 逐个输出；
+- **同一目标若涉及多个【相互独立的最终交付物类别】**（如同一站点的"后台权限"与"钱包私钥"与"服务器权限"是三条独立可验证结果），**按「目标 × 类别」拆成多条独立 goal**（如 "pods.finance：后台权限"、"pods.finance：钱包私钥"、"pods.finance：服务器权限"），每条可单独达成/单独放弃——不要把一个域名的多个类别揉成一条 goal，否则单条攻击面收口（甚至 token-drain 熔断）会把整域名目标一起废弃；
+- 描述里**没有具体目标**（例如只给了搜索引擎 key、要求自行搜索资产）→ **不要臆造目标、也不要输出聚合目标**：不要调用 set_goals（留空）。系统会在侦察确定目标集后通过 set_targets 建立逐目标 goal 并登记测试范围；
+- **侦察可以放宽、纳入必须收紧**：搜索/侦察阶段可以广泛收集候选资产，但只有确认归属（置信度 ≥70%）的目标才交给 set_targets；低置信候选只作为资产/线索保留，不纳入测试范围；
+- 不要把多个目标合并成一条。`
+
 // GoalSpec is one decomposed objective.
 type GoalSpec struct {
 	Text           string   `json:"text"`
@@ -71,7 +100,9 @@ type GoalSpec struct {
 }
 
 // DecomposeGoalsWithProvider runs goal/constraint/scope extraction using an Eino ChatModel.
-func DecomposeGoalsWithProvider(ctx context.Context, prov model.ToolCallingChatModel, dataDir, goalText, desc string, as *db.AssetStore, ts *db.ExplorationStore, taskID int64, nonStreaming bool, maxTokens int, emit func(db.Activity)) []GoalSpec {
+// DecomposeGoalsWithProvider ... targets (explicit list) and multi (target mode)
+// together drive the multi-target tail; see goalsMultiTail / goalsMultiAutoTail.
+func DecomposeGoalsWithProvider(ctx context.Context, prov model.ToolCallingChatModel, dataDir, goalText, desc string, as *db.AssetStore, ts *db.ExplorationStore, taskID int64, targets []string, multi, nonStreaming bool, maxTokens int, emit func(db.Activity)) []GoalSpec {
 	if prov == nil {
 		return nil
 	}
@@ -87,6 +118,24 @@ func DecomposeGoalsWithProvider(ctx context.Context, prov model.ToolCallingChatM
 	if as != nil && taskID > 0 {
 		tools = append(tools, tsx.addTaskScope())
 		sys += goalsScopeTail
+	}
+	// 多目标任务:把权威目标清单注入,并要求按目标逐条拆分(见 goalsMultiTail)。
+	if multi {
+		var b strings.Builder
+		for _, tg := range targets {
+			if v := strings.TrimSpace(tg); v != "" {
+				b.WriteString("- " + v + "\n")
+			}
+		}
+		if b.Len() > 0 {
+			sys += fmt.Sprintf(goalsMultiTail, b.String())
+		} else {
+			sys += goalsMultiAutoTail
+		}
+	}
+	if multi {
+		// 多目标独立性强约束:目标之间默认无关联,各自为战。代码固定尾,DB 正文改不掉。
+		sys += multiTargetIsolationRule
 	}
 	userMsg := "任务目标：\n" + goalText
 	if d := strings.TrimSpace(desc); d != "" {

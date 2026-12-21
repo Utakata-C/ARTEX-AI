@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -50,6 +53,10 @@ type Task struct {
 	// list_untested_assets、态势里不注入 coverage 块(scope 字段仍保留)。company 关联
 	// (task_scope kind=company)与此开关无关，永不受影响。见 db/task_scope.go。
 	CoverageEnabled bool `json:"coverage_enabled"`
+	// TargetMode/Targets 是「多目标任务」声明:single(默认)=常规单目标;multi=targets
+	// 里每个目标(域名/IP)都必须各自达成最终结果。见 server/goals.go 的逐目标展开。
+	TargetMode string   `json:"target_mode"`
+	Targets    []string `json:"targets,omitempty"`
 }
 
 // TaskDeleteResult reports optional related-data cleanup performed in the same
@@ -154,6 +161,103 @@ type TaskCreateOptions struct {
 	// CoverageEnabled 是「资产覆盖度功能」开关;nil=默认开(true)，让不关心该开关的创建
 	// 路径(编排 spawn、老 API)沿用原行为。仅 web 创建任务时可显式传 false 关闭。
 	CoverageEnabled *bool
+	// TargetMode/Targets 声明多目标任务:target_mode=multi 时 targets 是权威目标清单,
+	// 每个目标都要各自达成最终结果。空 TargetMode = single(默认)。
+	TargetMode string
+	Targets    []string
+}
+
+// NormalizeTargetMode maps a raw target-mode input to "single" (default) or "multi".
+func NormalizeTargetMode(m string) string {
+	if strings.EqualFold(strings.TrimSpace(m), "multi") {
+		return "multi"
+	}
+	return "single"
+}
+
+// NormalizeTargets trims, drops empties, and de-duplicates (case-insensitive) the
+// declared multi-target list while preserving first-seen order. A URL target is
+// reduced to its hostname so goals/asset matching line up.
+func NormalizeTargets(in []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, raw := range in {
+		v := normalizeTargetValue(raw)
+		if v == "" {
+			continue
+		}
+		k := strings.ToLower(v)
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		out = append(out, v)
+	}
+	return out
+}
+
+// normalizeTargetValue reduces an input target to a bare host when it is a URL or
+// carries a path; plain domains/IPs pass through unchanged.
+func normalizeTargetValue(v string) string {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return ""
+	}
+	// CIDR 的 "/24" 不是路径：先按网段识别并原样保留，否则会被下面的 '/' 截断成裸 IP。
+	if _, _, err := net.ParseCIDR(v); err == nil {
+		return v
+	}
+	if strings.Contains(v, "://") {
+		if u, err := url.Parse(v); err == nil && u.Hostname() != "" {
+			return u.Hostname()
+		}
+	}
+	if i := strings.IndexByte(v, '/'); i > 0 {
+		v = v[:i]
+	}
+	return strings.TrimSpace(v)
+}
+
+// GroupTargetsByRoot normalizes a target list and collapses domains to their root
+// domain (eTLD+1). Multi-target granularity = one goal per root domain, so FOFA's
+// many subdomains of the same company don't explode into hundreds of targets.
+// IPs / CIDRs pass through (they have no registrable root).
+func GroupTargetsByRoot(in []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, raw := range NormalizeTargets(in) {
+		v := raw
+		if net.ParseIP(v) == nil && !strings.Contains(v, "/") {
+			if root, _ := RootDomain(v); root != "" {
+				v = root
+			}
+		}
+		k := strings.ToLower(v)
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		out = append(out, v)
+	}
+	return out
+}
+
+// normalizeTargetsDefault maps a nil/empty target list to an empty (non-nil) slice
+// so json.Marshal always produces '[]' instead of 'null' (a JSON 'null' in the
+// NOT NULL targets column breaks archive snapshot/restore round-trips).
+func normalizeTargetsDefault(targets []string) []string {
+	if targets == nil {
+		return []string{}
+	}
+	return targets
+}
+
+// SetTaskTargets updates a multi-target task's target list (declared after recon
+// via the set_targets tool, or derived from the description at creation).
+func (d *DB) SetTaskTargets(id int64, targets []string) error {
+	b, _ := json.Marshal(GroupTargetsByRoot(targets))
+	_, err := d.Exec(`UPDATE tasks SET targets=$2 WHERE id=$1`, id, string(b))
+	return err
 }
 
 // CreateTaskWithOptions creates an exploration, task, direct source relations,
@@ -167,6 +271,15 @@ func (d *DB) CreateTaskWithOptions(description, goal string, opts TaskCreateOpti
 		return nil, err
 	}
 	opts.CompanyIDs = companyIDs
+	targetMode := NormalizeTargetMode(opts.TargetMode)
+	if targetMode != "multi" {
+		targetMode = "single"
+	}
+	targets := NormalizeTargets(opts.Targets)
+	// targets 可能为 nil(单目标任务):json.Marshal(nil) 会写 JSON 'null',
+	// 快照归档/恢复(round-trip)时 'null' 解回 nil → updateJSONRow 绑定 NULL,
+	// 撞 targets 的 NOT NULL 约束。空清单统一落 '[]'。
+	targetsJSON, _ := json.Marshal(normalizeTargetsDefault(targets))
 	tx, err := d.Begin()
 	if err != nil {
 		return nil, err
@@ -221,12 +334,12 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 		SourceTaskIDs:  append([]int64(nil), opts.SourceTaskIDs...),
 		CompanyIDs:     append([]int64(nil), opts.CompanyIDs...),
 		TimeoutSeconds: opts.TimeoutSeconds, PlanHeartbeatSeconds: opts.PlanHeartbeatSeconds,
-		CoverageEnabled: coverageEnabled,
+		CoverageEnabled: coverageEnabled, TargetMode: targetMode, Targets: targets,
 	}
 	if err := tx.QueryRow(`
-INSERT INTO tasks(name, category_id, description, goal, exploration_id, llm_profile_id, active_llm_profile_id, timeout_seconds, plan_heartbeat_seconds, coverage_enabled)
-VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9)
-RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, description, goal, expID, active, opts.TimeoutSeconds, opts.PlanHeartbeatSeconds, coverageEnabled).Scan(&t.ID, &t.Status, &t.Paused, &t.CreatedAt); err != nil {
+INSERT INTO tasks(name, category_id, description, goal, exploration_id, llm_profile_id, active_llm_profile_id, timeout_seconds, plan_heartbeat_seconds, coverage_enabled, target_mode, targets)
+VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9,$10,$11)
+RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, description, goal, expID, active, opts.TimeoutSeconds, opts.PlanHeartbeatSeconds, coverageEnabled, targetMode, string(targetsJSON)).Scan(&t.ID, &t.Status, &t.Paused, &t.CreatedAt); err != nil {
 		return nil, err
 	}
 	if err := insertTaskRelations(tx, t.ID, opts.SourceTaskIDs); err != nil {
@@ -330,12 +443,19 @@ func insertTaskLLMProfiles(tx *sql.Tx, taskID int64, profileIDs []int64) error {
 
 const taskCols = `id, COALESCE(name,''), category_id,
 COALESCE((SELECT category.name FROM task_categories category WHERE category.id=tasks.category_id),''),
-description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(coverage_enabled,true), first_run_at, deadline_at`
+description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(coverage_enabled,true), first_run_at, deadline_at, COALESCE(target_mode,'single'), COALESCE(targets,'[]')`
 
 func scanTask(sc interface{ Scan(...any) error }) (*Task, error) {
 	var t Task
-	if err := sc.Scan(&t.ID, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.PlanHeartbeatSeconds, &t.CoverageEnabled, &t.FirstRunAt, &t.DeadlineAt); err != nil {
+	var targetsRaw []byte
+	if err := sc.Scan(&t.ID, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.PlanHeartbeatSeconds, &t.CoverageEnabled, &t.FirstRunAt, &t.DeadlineAt, &t.TargetMode, &targetsRaw); err != nil {
 		return nil, err
+	}
+	if len(targetsRaw) > 0 {
+		_ = json.Unmarshal(targetsRaw, &t.Targets)
+	}
+	if t.TargetMode == "" {
+		t.TargetMode = "single"
 	}
 	t.Pinned = t.PinnedAt != nil
 	return &t, nil

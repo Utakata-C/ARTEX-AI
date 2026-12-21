@@ -2029,3 +2029,48 @@ func (s *ExplorationStore) ConfirmFactWithEvidence(id int64, origin, evidence st
 	}
 	return nil
 }
+
+// MarkGoalAbandonedWithReason 把多目标任务里一个经确证不可达的目标置为 abandoned,
+// 并把「为什么判定不可达」写进 payload。abandoned 与 met 一样计入「已收敛」,任务
+// 完成判定只以「全部 met」为准(见 ToolSet.closeTargetTool/goalMet)。
+// 返回挂上的留痕 fact id。
+func (s *ExplorationStore) MarkGoalAbandonedWithReason(id int64, reason, origin, confidence string) (int64, error) {
+	conf := strings.ToLower(strings.TrimSpace(confidence))
+	if conf == "" {
+		conf = "observed" // 默认按已确证处理(兼容旧调用)
+	}
+	audit := map[string]any{
+		"abandoned_at":       time.Now().UTC().Format(time.RFC3339),
+		"state":              "abandoned",
+		"abandon_reason":     reason,
+		"abandon_confidence": conf,
+	}
+	if origin != "" {
+		audit["abandoned_by"] = origin
+	}
+	raw, _ := json.Marshal(audit)
+	res, err := s.db.Exec(`UPDATE exploration_nodes
+SET state='abandoned', payload = json_patch(payload, $1), content_version=content_version+1
+WHERE id=$2 AND exploration_id=$3 AND kind='goal'`, string(raw), id, s.expID)
+	if err != nil {
+		return 0, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return 0, fmt.Errorf("目标不存在")
+	}
+	// 留痕 fact:让放弃原因落图谱,而非只藏在 payload 里。规划者/主 agent 读 recent_facts
+	// 就能看到"该目标因何 abandoned、穷尽到什么程度"。
+	factID, ferr := s.AddNode(KindFact, map[string]any{
+		"summary":    "目标已判定不可达",
+		"detail":     "abandoned 原因：" + reason,
+		"confidence": conf,
+		"abandoned":  true,
+		"goal_id":    id,
+		"origin":     origin,
+	}, 5, "confirmed", "system", nil)
+	if ferr == nil && factID > 0 {
+		_ = s.Link(id, RelYields, factID) // goal --yields--> 放弃留痕 fact
+		return factID, nil
+	}
+	return 0, err
+}
