@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/jaykwok/artex/db"
 	einotools "github.com/jaykwok/artex/internal/einoruntime/tools"
@@ -74,6 +75,20 @@ type ToolSet struct {
 	// killWork, if set, terminates a running work by intent id (engine callback,
 	// wired by the planner). nil = the kill_work tool reports unavailable.
 	killWork func(intentID int64) error
+	// httpWorkDir is where oversized http_request response bodies are spilled.
+	// Wired per-run by the worker (intent dir); chat agents fall back to the
+	// work root on ctx (see workroot.go).
+	httpWorkDir string
+	// httpUA, if set, resolves the task-stable User-Agent for http_request
+	// (same value Bash exports); nil = cover.UA.
+	httpUA func(taskID int64) string
+	// httpProxy is the task egress proxy used by http_request/js_extract when
+	// the caller doesn't pass an explicit proxy. Empty = direct.
+	httpProxy string
+	// fileMu/fileHashes cache per-file content hashes within one run so
+	// file_query mode=info can report "changed" without re-reading.
+	fileMu     sync.Mutex
+	fileHashes map[string]string
 	// steerWork, if set, queues a mid-run course-correction for the work running an
 	// intent id (engine callback, wired by the planner): the worker injects it before
 	// its next tool call and re-plans, without being killed. nil = tool unavailable.
@@ -168,6 +183,9 @@ func NewToolSet(ts *db.ExplorationStore, worker string) *ToolSet {
 // SetTaskID sets the PG task id on this ToolSet so that report_finding can
 // dual-write to the standalone findings table (which survives task deletion).
 func (t *ToolSet) SetTaskID(id int64) { t.taskID = id }
+
+// SetHTTPProxy wires the task egress proxy used by http_request/js_extract.
+func (t *ToolSet) SetHTTPProxy(proxy string) { t.httpProxy = strings.TrimSpace(proxy) }
 
 // SetCoverageEnabled records whether this task has the asset-coverage feature on
 // (default enabled). Passing false makes graphOverviewData omit the coverage block

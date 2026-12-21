@@ -242,6 +242,10 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 
 	runDir := ensureRunDir(w.workDir, taskID, intent.ID)
 	ctx = intercept.WithReviewContext(ctx, runDir, intercept.ReviewBackground{})
+	// http_request/file_query/js_extract：超大响应体落到本意图目录；对话型 agent
+	// 与子代理经 ctx 上的 work root 回落（见 workroot.go）。
+	tsx.SetHTTPWorkDir(runDir)
+	ctx = WithWorkRoot(ctx, runDir)
 
 	// worker 刻意不给 MultiEdit/Glob/Grep：文件精改用 Edit、检索走 Bash(grep/find)
 	builtins, rc, closeBuiltin := buildBuiltinTools(ctx, runDir, cmdOutDir(runDir), w.proxyAddr, w.proxyCACert, w.webSearch, "MultiEdit", "Glob", "Grep")

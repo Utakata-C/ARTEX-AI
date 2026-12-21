@@ -1,5 +1,9 @@
 package agent
 
+// maxToolOutputChars 是单个工具结果回灌模型的内联上限（字符）。http_request 的
+// 大响应落盘阈值与它保持一致——超出部分模型用 Read/file_query 分段看。
+const maxToolOutputChars = 30000
+
 // 本文件把内置 agent 的「默认提示词正文」(段 [A]) 变成可枚举、可被服务端幂等
 // 播种进 agent_prompts 表的目录 —— 镜像 toolcatalog.go 的 BuiltinToolSeeds()。
 //

@@ -47,6 +47,7 @@ func (s *Server) hostTools() ([]einotool.BaseTool, map[string][]string) {
 	tools := append(s.m.HostTools(), s.orchestrationTools()...)
 	tools = append(tools, s.findingRetestTools()...)
 	tools = append(tools, s.platformTools()...) // 平台操作工具(建改 skill/工具/MCP，给 Auto 用)
+	tools = append(tools, s.fofaSearchTool())   // FOFA 资产发现,tools 表绑定 worker/planner/mainagent
 	custom, customRows, err := s.customTools()
 	if err != nil {
 		log.Printf("[custom-tool] 加载失败: %v", err)

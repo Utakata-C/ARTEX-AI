@@ -234,6 +234,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		}
 		s.startBackground(func() { s.evidenceStore().RunGC(s.ctx) })
 		s.seedPythonInterpreter()                                // 自定义脚本工具:开机检测 python 解释器入库(仅空时)
+		s.seedFofaTool()                                         // FOFA 测绘查询工具 seed 进 tools 表(未配 key 也可用,调用时提示)
 		s.startBackground(func() { newScheduler(s).Run(s.ctx) }) // P3 触发器调度(定时/finding/目标事件),仅自定义 agent
 		// 漏洞 IM 推送投递引擎。与 Scheduler 并列但独立：推送的实时性要求(3s)
 		// 与触发器的业务节奏不同，且两者失败互不牵连——推送卡住不该影响 agent 触发。
@@ -885,6 +886,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/sync/scopesentry/projects", s.syncSSProjects)
 	mux.HandleFunc("GET /api/sync/scopesentry/tasks", s.syncSSTasks)
 	mux.HandleFunc("POST /api/sync/scopesentry/sync", s.syncSSRun)
+	// 资产同步 — FOFA 网络空间测绘(查询/探活/入库)
+	mux.HandleFunc("POST /api/fofa/search", s.fofaSearchHandler)
+	mux.HandleFunc("POST /api/fofa/probe", s.fofaProbeHandler)
+	mux.HandleFunc("POST /api/fofa/import", s.fofaImportHandler)
 	// Skill CRUD (文件系统)
 	mux.HandleFunc("GET /api/skills", s.fsListSkills)
 	mux.HandleFunc("POST /api/skills", s.fsCreateSkill)
@@ -3312,6 +3317,8 @@ func (s *Server) settingsPayload() map[string]any {
 		"notify_enabled":             s.m.pg.GetBool(settingNotifyEnabled, true),
 		"notify_public_base_url":     notifyPublicBaseURL(s.m.pg),
 		"notify_digest_interval_min": notifyDigestIntervalMin(s.m.pg),
+		// FOFA 网络空间测绘。key 为 write-only：只回显「是否已配置」。
+		"fofa_key_set": s.fofaKey() != "",
 	}
 }
 
@@ -3382,10 +3389,26 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		NotifyEnabled    *bool   `json:"notify_enabled"`
 		NotifyBaseURL    *string `json:"notify_public_base_url"`
 		NotifyDigestMins *int    `json:"notify_digest_interval_min"`
+		// FOFA 网络空间测绘。FofaKey 为 write-only：省略=不改，""=清空。
+		FofaKey   *string `json:"fofa_key"`
+		FofaEmail *string `json:"fofa_email"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
+	}
+	// FOFA 系统 apikey（write-only：省略=不改，""=删除该设置行）。
+	if req.FofaKey != nil {
+		if err := s.setOrDeleteSetting(settingFofaKey, *req.FofaKey); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.FofaEmail != nil {
+		if err := s.setOrDeleteSetting(settingFofaEmail, *req.FofaEmail); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
 	}
 	if req.ConstraintsInjectPlanner != nil {
 		if err := s.m.pg.SetBool(settingConstraintsInjectPlanner, *req.ConstraintsInjectPlanner); err != nil {

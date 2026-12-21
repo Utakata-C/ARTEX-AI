@@ -1,0 +1,17 @@
+# Build artifacts
+httpagent
+httpagent.exe
+dist/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Session and history data (local only)
+~/.httpagent/

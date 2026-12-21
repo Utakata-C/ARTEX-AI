@@ -99,6 +99,9 @@ func (c *ChatAgent) run(ctx context.Context, agentKey, sessionID, message string
 	sessionWorkDir := filepath.Join(c.workDir, "sessions", sessionID)
 	_ = os.MkdirAll(sessionWorkDir, 0o755)
 	ctx = intercept.WithReviewWorkingDirectory(ctx, sessionWorkDir)
+	// 对话型 agent（pentest/auto/自定义）的 http_request/file_query/js_extract
+	// 经 ctx work root 拿到会话目录（它们的工具实例来自共享 ToolSet，无字段）。
+	ctx = WithWorkRoot(ctx, sessionWorkDir)
 
 	outDir := filepath.Join(sessionWorkDir, "cmd-output")
 	base, rc, closeBuiltin := buildBuiltinTools(ctx, sessionWorkDir, outDir, c.proxyAddr, c.proxyCACert, ws)
