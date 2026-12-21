@@ -12,10 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cloudwego/eino/schema"
 	"github.com/jaykwok/artex/agent"
 	"github.com/jaykwok/artex/db"
 	"github.com/jaykwok/artex/internal/einoruntime/checkpoint"
-	"github.com/cloudwego/eino/schema"
 )
 
 func isolationFixture(t *testing.T) (*Server, *Task) {
@@ -97,7 +97,10 @@ func TestIntentPauseSteerAndConversationIsolation(t *testing.T) {
 			return nil, ctx.Err()
 		}
 	}}
-	w := agent.NewWorker(p, s.m.dir, store, 10000, 4)
+	// window 给 200000(而非 10000):本测试考察 pause/steer/会话隔离,不是压缩。
+	// 10K 窗口下 summarization 阈值被夹到 8000 tok,worker 静态 system(规则尾 ~19K 字符)
+	// 首轮即触发摘要调用,把 steer/pause 的调用序打乱。200K → 阈值 172K,不触发。
+	w := agent.NewWorker(p, s.m.dir, store, 200000, 4)
 	w.SetNonStreaming(func() bool { return true })
 	s.engine.SetAuthoritativeAgentResolver(func(*Task) (*agent.Planner, *agent.Worker) { return nil, w })
 	send := func(id int64, request string) call {

@@ -137,6 +137,10 @@ func DecomposeGoalsWithProvider(ctx context.Context, prov model.ToolCallingChatM
 		// 多目标独立性强约束:目标之间默认无关联,各自为战。代码固定尾,DB 正文改不掉。
 		sys += multiTargetIsolationRule
 	}
+	// 授权与角色边界(代码固定尾,与 planner 同源):规划/拆解阶段最容易触发大模型的
+	// 安全拒绝(见"凭据/私钥/提权"等词就误判在协助真实入侵),必须对 DB 可编辑正文
+	// 同样生效——由代码拥有,不可被提示词编辑覆盖。
+	sys += planningStageAuthorizationTail
 	userMsg := "任务目标：\n" + goalText
 	if d := strings.TrimSpace(desc); d != "" {
 		userMsg += "\n\n任务描述（背景信息，可能含靶标范围/flag 数量/交战说明；仅供参考，不要臆造其中未提及的内容）：\n" + d

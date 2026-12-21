@@ -9,13 +9,13 @@ import (
 	"strings"
 	"sync"
 
+	einotool "github.com/cloudwego/eino/components/tool"
+	"github.com/cloudwego/eino/schema"
 	"github.com/jaykwok/artex/agent"
 	"github.com/jaykwok/artex/db"
 	"github.com/jaykwok/artex/internal/einoruntime/middleware"
 	einotools "github.com/jaykwok/artex/internal/einoruntime/tools"
 	"github.com/jaykwok/artex/traffic"
-	einotool "github.com/cloudwego/eino/components/tool"
-	"github.com/cloudwego/eino/schema"
 )
 
 // buildAgentAugment connects the DB agent_visibility table into the Eino agent
@@ -376,6 +376,24 @@ func seedToolsAndResolver(pg *db.DB, domainReg map[string]einotool.BaseTool) fun
 		} else if err := pg.SetSetting(portPentestBindFlag, "true"); err != nil {
 			log.Printf("[tools] port_scan pentest flag 写入失败: %v", err)
 		}
+	}
+	// 首选工具指令的系统提示词通道:与 Bash 描述上的 preferredToolNote 是同一段文案,
+	// 但放在每轮都在的系统提示里,避免模型"没重读工具描述就直接写 curl"。
+	agent.PreferredToolsNote = func(agentKey string) string {
+		rows, err := pg.ListTools()
+		if err != nil {
+			return ""
+		}
+		var preferred []string
+		for _, row := range rows {
+			if row.Prefer && row.Enabled && contains(row.Agents, agentKey) {
+				preferred = append(preferred, "- "+row.Key+"："+firstLine(row.Description, 120))
+			}
+		}
+		if len(preferred) == 0 {
+			return ""
+		}
+		return preferredToolNote(preferred)
 	}
 	return func(ctx context.Context, agentKey string, tools []einotool.BaseTool) []einotool.BaseTool {
 		rows, err := pg.ListTools()

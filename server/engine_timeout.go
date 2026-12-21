@@ -129,7 +129,12 @@ func (e *Engine) clockCtx(base context.Context, t *Task, final bool) context.Con
 	if dl <= 0 && !final {
 		return base // no timeout → unchanged behavior
 	}
-	return agent.WithTaskClock(base, agent.TaskClock{DeadlineUnix: dl, Final: final})
+	// StartUnix = deadline - timeout，供 planner/worker 算进度百分比（见 agent.TaskClock）。
+	var start int64
+	if dl > 0 && t.TimeoutSeconds > 0 {
+		start = dl - int64(t.TimeoutSeconds)
+	}
+	return agent.WithTaskClock(base, agent.TaskClock{DeadlineUnix: dl, Final: final, StartUnix: start})
 }
 
 // ---------- 协调器 ----------

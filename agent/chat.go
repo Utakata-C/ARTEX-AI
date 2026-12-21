@@ -8,29 +8,30 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cloudwego/eino/adk"
+	"github.com/cloudwego/eino/components/model"
+	"github.com/jaykwok/artex/agent/chainskel"
 	"github.com/jaykwok/artex/db"
 	"github.com/jaykwok/artex/guard"
 	"github.com/jaykwok/artex/intercept"
 	"github.com/jaykwok/artex/internal/einoruntime/checkpoint"
 	"github.com/jaykwok/artex/internal/einoruntime/middleware"
 	"github.com/jaykwok/artex/internal/einoruntime/runner"
-	"github.com/cloudwego/eino/adk"
-	"github.com/cloudwego/eino/components/model"
 )
 
 // ChatAgent is the generic, task-independent conversational runner behind the chat
 // page. Any agent (built-in OR custom, by key) can be chatted with, multi-turn
 // history persisted in SQLite eino_sessions.
 type ChatAgent struct {
-	prov           model.ToolCallingChatModel
-	workDir        string
-	sessions       *checkpoint.SessionStore
-	cpStore        adk.CheckPointStore
-	window         int
-	proxyAddr      string
-	proxyCACert    string
-	webSearch      WebSearchOpts
-	guard          *guard.Guard
+	prov             model.ToolCallingChatModel
+	workDir          string
+	sessions         *checkpoint.SessionStore
+	cpStore          adk.CheckPointStore
+	window           int
+	proxyAddr        string
+	proxyCACert      string
+	webSearch        WebSearchOpts
+	guard            *guard.Guard
 	hooks            *RuntimeHooks
 	nonStreamingFn   func() bool
 	maxTokensFn      func() int
@@ -64,7 +65,23 @@ func chatWorkDirSpec(workDir string) string {
 }
 
 func chatSystem(ctx context.Context, agentKey, dataDir, workDir string) string {
-	return renderSystem(ctx, agentKey, DefaultAssistantPrompt, chatVars{DataDir: dataDir, Now: nowStr()}) + chatWorkDirSpec(workDir)
+	sys := renderSystem(ctx, agentKey, DefaultAssistantPrompt, chatVars{DataDir: dataDir, Now: nowStr()}) + chatWorkDirSpec(workDir)
+	// 独立渗透 agent 与漏洞对话都会自己发请求/写文件,与 worker 同受指纹卫生红线
+	// 约束;通用助手与平台操作类 agent 不直接触达目标,不追加(免得把渗透纪律塞进
+	// 无关角色)。
+	if agentKey == "pentest" || agentKey == "finding" {
+		sys += fingerprintHygieneRule
+	}
+	// 判定类 agent 的反证 checklist 常驻（chains L4→verifier 层）：跳过工具调用也
+	// 有判据在 system 里。retester 复用（finding/verifier 键随漏洞对话/验证子系统
+	// 移植后生效,条件判断目前无副作用）。
+	if agentKey == "verifier" || agentKey == "retester" || agentKey == "finding" {
+		sys += "\n\n" + chainskel.VerifierChecklist("")
+	}
+	// 首选工具指令(如 http_request / port_scan)同样进系统提示:工具描述是"用到才
+	// 看",系统提示是每轮都在,命中率不同。未接线或无首选工具时 preferredNoteFor 返回空串。
+	sys += preferredNoteFor(agentKey)
+	return sys
 }
 
 type chatVars struct{ DataDir, Now string }

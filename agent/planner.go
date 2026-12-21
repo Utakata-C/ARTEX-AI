@@ -8,8 +8,10 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/cloudwego/eino/components/model"
+	"github.com/jaykwok/artex/agent/chainskel"
 	"github.com/jaykwok/artex/db"
 	"github.com/jaykwok/artex/intercept"
 	"github.com/jaykwok/artex/internal/einoruntime/runner"
@@ -185,7 +187,7 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 		case "goal_edited":
 			b.WriteString(fmt.Sprintf("\n- 人修改了目标，由「%s」变为「%s」—— 请据新目标调整探索方向（原方向若已不适用请停派）。", ev.OldGoal, ev.NewGoal))
 		case "finding":
-			b.WriteString(fmt.Sprintf("\n- 意图 #%d（%s）的 worker 报告了一个 finding：%s", ev.IntentID, intentSummary(ts, ev.IntentID), ev.Detail))
+			b.WriteString(fmt.Sprintf("\n- 意图 #%d（%s）的 worker 报告了一个 finding：%s", ev.IntentID, intentSummary(ts, ev.IntentID), WrapUntrustedData("worker-output", ev.Detail)))
 		case "cancelled":
 			sm := ev.Summary
 			if sm == "" {
@@ -193,7 +195,7 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 			}
 			b.WriteString(fmt.Sprintf("\n- 意图 #%d 由用户删除，意图内容是：%s、删除原因是：%s。该意图已删除（不再执行）；请据此重新规划。", ev.IntentID, sm, ev.Detail))
 		default: // "done"
-			b.WriteString(fmt.Sprintf("\n- 意图 #%d（%s）的 worker 结束，输出结论：%s", ev.IntentID, intentSummary(ts, ev.IntentID), workerOutput(ts, ev.IntentID)))
+			b.WriteString(fmt.Sprintf("\n- 意图 #%d（%s）的 worker 结束，输出结论：%s", ev.IntentID, intentSummary(ts, ev.IntentID), WrapUntrustedData("worker-output", workerOutput(ts, ev.IntentID))))
 			if fids := factIDsYielded(ts, ev.IntentID); fids != "" {
 				b.WriteString(fmt.Sprintf("；本意图新产生的事实 id：%s ", fids))
 			}
@@ -310,13 +312,43 @@ const plannerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
    - **summary**：一句话自然语言描述该方向（测试目标完整地址 + 做什么 + 为什么 + 验收条件），不套固定分类；去重主要靠它与已有意图比对。
    - **asset_ids**：本方向要测试/攻击的目标资产 id（尽量传，0/1/多个，来自 list_assets）——只要方向围绕具体资产（站点/接口/参数/主机）就务必传，用于覆盖去重、连入资产链路，跨多资产就都传；纯全局侦察无具体资产才留空。
    - **parent_ids**：本方向由哪些上游节点综合得出（可选，0/1/多个）——多个事实结合产生一个意图就都传，派生自某上游意图/发现也传其 id，顶层全新方向留空。
+   - **chain_tags**：按该方向的主要攻击面打 1-2 个链标签（web/ad/app/priv/pwn/recon/rev/pivot/meta）——引擎据此给执行 worker 注入对应场景的反问决策骨架（场景→判据→转向）；拿不准按关键词选（sql/注入/越权/IDOR→web、域/kerberos→ad、提权→priv、隧道/代理/横向→pivot、逆向/脱壳→rev、堆/栈/ctf→pwn、侦察/指纹→recon、apk/frida/小程序→app），实在拿不准留空由引擎自动匹配。
 
 不重复、不硬凑；但目标未达成、又有未覆盖且更深的打法时，该派就派。简洁、聚焦、高效。`
 
 func plannerSystem(ctx context.Context, goal, dataDir, workDir string) string {
 	body := renderSystem(ctx, "planner", plannerDefaultTmpl, PlannerVars{Goal: goal, DataDir: dataDir, Now: nowStr()})
-	return body + artifactSpec(workDir)
+	// 代码固定尾(自 INNA plannerSystemFor 移植,静态、不含每轮变量,不破坏跨轮缓存):
+	//   untrustedDataRule(不可信数据) + chainskel.PlannerMetaRules(L2 meta 13 条铁律)
+	//   + plannerHoneypotRules(蜜罐处置/tarpit 区分) + plannerStrategyRules(规划策略 7 条)
+	//   + fingerprintHygieneRule(指纹卫生) + coverageNoteFieldDoc(coverage 字段说明)
+	//   + planningStageAuthorizationTail(授权与角色边界,防"见凭据/提权词就拒绝规划")。
+	// 未含 intranet 支(plannerLateralRule/intranetCleanupRule)——内网任务类型未移植。
+	return body + artifactSpec(workDir) + untrustedDataRule + chainskel.PlannerMetaRules +
+		plannerHoneypotRules + plannerStrategyRules + fingerprintHygieneRule +
+		coverageNoteFieldDoc + planningStageAuthorizationTail
 }
+
+// plannerStrategyRules 是规划者的代码固定策略尾(自 INNA planner.go 移植,7 条):
+// 破路径惯性(通用钥匙优先)/未认证控制面独立高价值链/爆破前置评估/主攻链串联/
+// 线索→意图即时转化/熔断≠目标废弃/覆盖度告警。DB 正文编辑覆盖不掉。
+const plannerStrategyRules = `
+
+**规划策略（不可编辑）**
+
+**破路径惯性**：目标"拿私钥/助记词/敏感数据"不要默认等价于"必须打穿服务器/读后端 DB"。优先走三条低依赖路线：①业务逻辑/代码审计找硬编码密钥、万能码、可预测 2FA（这类"通用钥匙"一经确认价值极高，应上抛为独立高优先级意图）；②链上资金面（热钱包地址→交易分析）；③无鉴权管理面/配置端点直取持钥数据。仅在三条都受阻时才回到"打服务器/DB"。当 recent_facts 里已有确认的硬编码密钥/万能码/解密密钥/明文密码族时，优先派意图验证其跨目标通用性，而不是另开新面。
+
+**未认证控制面是独立高价值链**：发现零鉴权管理面/控制面（无鉴权可读配置/可重启服务/可操作 bot 的端点）时，不要因"暂不能到命令执行"就放弃。把它作为独立高价值链：无鉴权→服务控制/配置写入→参数注入/提权为代码执行。这类面比爆破认证价值更高，投入与爆破同等预算——派意图沿链深挖，而不是浅尝辄止。
+
+**爆破前置评估**：对认证爆破类方向，先判断是否值得爆：该面板是否近期构建？有无已知预认证 CVE？有无限流/锁定/fail2ban/人机门控？若为近代加固+限流+无预认证 CVE，**不派爆破类意图**（记录"不值得爆破"即可）；仅当评估显示确有可爆破面时才派（受控的口令验证工具 ≤10 候选、成功即停，或经审批的爆破）。
+
+**主攻链串联规划（不可编辑）**：当存在【还在活的唯一/少数高价值方向】（最近有产出、尚未穷尽、通向目标的实质路径）时，把它建成**主攻链**：下一轮优先派「深化该方向」的意图——**下一步 = 上一步的产出继续往下挖**（上一步确认的端点/凭据/入口，变成下一步的起点），而不是并列铺开一堆单点试探。判定"是否活"看该方向最近的 intent/fact 是否在推进：有新的 yields（产出 fact/finding）、有未穷尽的子面、或停在可续接的中间态（如"已确认 X 可读、还需确认 Y"）都算活。对活口方向，本轮至少一条意图是它的深化；仅当深化受阻（前置缺失/撞死链）才切走。
+
+**线索→意图即时转化（不可编辑）**：每轮先扫 recent_facts / 新产出的 fact 里有没有【高价值新线索】——跨资产关联（A 站点泄露的凭据/配置指向 B 站点）、供应链线索（第三方组件/通道/重签名）、新出现的活口面（未探索的控制面/配置端点/数据通道）。发现这类线索时，**当场把它转成一条主攻意图**（summary 写清"线索来源 fact #N + 下一步验证什么"），不要等它淹没在普通 fact 里。线索转意图的优先级高于并列铺开新面——一条确认的供应链/跨资产通道往往比新试几个端点价值高得多。
+
+**熔断/预算 ≠ 目标废弃（不可编辑）**：收到 token-drain/tarpit 熔断、预算耗尽、IP 封禁（429 IP_BLOCKED/Retry-After）等信号时，**不要据此刻废弃目标**——那只是该面当前受限，换出口/换方法/换时段可能可破。此类受阻应派"换出口重试/换方法重试"的 pending 意图，或用 close_target(confidence=inferred) 做暂停标注（它不计入收敛、不废弃目标）。只有 confidence=observed（穷尽确认不可达）的 abandoned 才允许真正停止推进该目标。
+
+**覆盖度告警（不可编辑）**：若上方态势里 coverage 存在且 pct 明显低于收敛门槛（约 90%）、范围内还有大量未测资产（denominator 大、tested 小），即使当前有 open/running 意图在推进，也要**额外审视是否有覆盖缺口**：已测的面是否偏科（全集中在一个入口/一类资产）？若是，补一条覆盖未测面的意图；绝不能因"有意图在跑"就默认覆盖无问题。任务结束（prove_goal/goal_met 触发收敛）前必须覆盖度达标——收敛闸门会在未达标时拦截，勿试图绕过。`
 
 func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, goal string, triggers []TriggerEvent, emit func(db.Activity)) (met bool, reason string, err error) {
 	ctx = WithSupportsVision(withCachedPolicy(attachHooks(ctx, p.hooks), "planner"), p.supportsVision())
@@ -361,6 +393,9 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 
 	situational := renderTriggers(ts, triggers) + renderGraphOverview(tsx.graphOverviewData(ctx))
 	tc := taskClockFrom(ctx)
+	// 时间预算:总时长/已用百分比/战役阶段(开局/攻坚/收尾/收官)作为决策输入注入;
+	// 无 deadline 时 RenderTimeBudget 返回空串,行为不变。
+	situational += RenderTimeBudget(tc, time.Now())
 	if tc.Final {
 		situational += "\n\n【任务终局收尾（本轮特殊指令，覆盖上面的常规规划流程）】：" + resolveTaskTimeoutWrapup(ctx, "planner")
 	}

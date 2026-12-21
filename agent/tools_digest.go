@@ -12,8 +12,8 @@ import (
 	"fmt"
 	"sort"
 
-	"github.com/jaykwok/artex/db"
 	einotool "github.com/cloudwego/eino/components/tool"
+	"github.com/jaykwok/artex/db"
 )
 
 // digestMemberEntry builds the compact per-member view expand_digest returns —
@@ -162,4 +162,149 @@ func (t *ToolSet) expandDigest() einotool.BaseTool {
 			}
 			return jsonResult(out)
 		})
+}
+
+// expandIndex returns the active digests under one asset (§6.2 level-0), each
+// with its body + member count — so the planner can drill an asset directory down
+// to its directions without reading every digest globally.
+func (t *ToolSet) expandIndex() einotool.BaseTool {
+	return t.readExpTool("expand_index",
+		"展开冷区某个资产条目（来自概览 cold_index）：返回该资产名下的 cold digest 列表（id/body/member_count）。再往下看某个 digest 的成员用 expand_digest(id)。",
+		map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"asset_id": map[string]any{"type": "integer", "description": "资产 id（来自概览 cold_index 的 asset_id；传 0 或省略取未锚定资产桶）"},
+			},
+		},
+		func(ctx context.Context, raw json.RawMessage) (string, error) {
+			var in struct {
+				AssetID int64 `json:"asset_id"`
+			}
+			_ = json.Unmarshal(raw, &in)
+			ads, _ := t.ts.ActiveDigests()
+			out := make([]map[string]any, 0)
+			for _, d := range ads {
+				members, _ := t.ts.DigestMembers(d.ID)
+				assetsByNode, _ := t.ts.NodeAssets(members)
+				match := in.AssetID == 0
+				for _, m := range members {
+					for _, a := range assetsByNode[m] {
+						if a == in.AssetID {
+							match = true
+						}
+					}
+					if match {
+						break
+					}
+				}
+				// asset_id==0 means "unanchored bucket": include only digests with no asset.
+				if in.AssetID == 0 {
+					anchored := false
+					for _, m := range members {
+						if len(assetsByNode[m]) > 0 {
+							anchored = true
+							break
+						}
+					}
+					match = !anchored
+				}
+				if !match {
+					continue
+				}
+				var p struct {
+					Body string `json:"body"`
+				}
+				_ = json.Unmarshal(d.Payload, &p)
+				out = append(out, map[string]any{"id": d.ID, "body": p.Body, "member_count": len(members)})
+			}
+			return jsonResult(map[string]any{"asset_id": in.AssetID, "digests": out})
+		})
+}
+
+// coldIndexOverview builds the per-asset cold-digest directory (§6.2) for
+// graph_overview's cold_index field: [{asset, asset_id?, digest_ids}] — one entry
+// per asset bucket. Each digest lands in EXACTLY ONE bucket — its representative
+// asset = the asset anchored on the most of its members (mode; tie-break lowest
+// id). Bucketing a digest into every asset its members touch would duplicate it
+// across dozens of buckets and blow up the top-level count instead of shrinking
+// it. A digest whose members anchor no asset falls into the 0 bucket
+// ("(未锚定资产)").
+func (t *ToolSet) coldIndexOverview() []map[string]any {
+	if t.ts == nil {
+		return nil
+	}
+	ads, err := t.ts.ActiveDigests()
+	if err != nil || len(ads) == 0 {
+		return nil
+	}
+	memByDigest := map[int64][]int64{}
+	var allMembers []int64
+	for _, d := range ads {
+		ms, _ := t.ts.DigestMembers(d.ID)
+		memByDigest[d.ID] = ms
+		allMembers = append(allMembers, ms...)
+	}
+	assetsByNode, _ := t.ts.NodeAssets(allMembers)
+
+	byAsset := map[int64]map[int64]bool{} // asset id → set of digest ids
+	assetSet := map[int64]bool{}
+	for dID, ms := range memByDigest {
+		counts := map[int64]int{}
+		for _, m := range ms {
+			for _, a := range assetsByNode[m] {
+				counts[a]++
+			}
+		}
+		rep, best := int64(0), 0
+		for a, c := range counts {
+			if c > best || (c == best && (rep == 0 || a < rep)) {
+				rep, best = a, c
+			}
+		}
+		if byAsset[rep] == nil {
+			byAsset[rep] = map[int64]bool{}
+		}
+		byAsset[rep][dID] = true
+		if rep != 0 {
+			assetSet[rep] = true
+		}
+	}
+	labels := map[int64]string{}
+	if t.as != nil && len(assetSet) > 0 {
+		ids := make([]int64, 0, len(assetSet))
+		for a := range assetSet {
+			ids = append(ids, a)
+		}
+		if assets, err := t.as.GetByIDs(ids); err == nil {
+			for _, a := range assets {
+				if v := assetValue(a); v != "" {
+					labels[a.ID] = v
+				}
+			}
+		}
+	}
+	index := make([]map[string]any, 0, len(byAsset))
+	for a, dset := range byAsset {
+		dids := make([]int64, 0, len(dset))
+		for d := range dset {
+			dids = append(dids, d)
+		}
+		sort.Slice(dids, func(i, j int) bool { return dids[i] < dids[j] })
+		entry := map[string]any{"digest_ids": dids}
+		if a == 0 {
+			entry["asset"] = "(未锚定资产)"
+		} else {
+			entry["asset_id"] = a
+			if l := labels[a]; l != "" {
+				entry["asset"] = l
+			} else {
+				entry["asset"] = fmt.Sprintf("#%d", a)
+			}
+		}
+		index = append(index, entry)
+	}
+	sort.Slice(index, func(i, j int) bool {
+		return fmt.Sprint(index[i]["asset"]) < fmt.Sprint(index[j]["asset"])
+	})
+	return index
 }

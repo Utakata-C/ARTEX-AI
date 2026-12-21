@@ -12,6 +12,9 @@ import (
 type TaskClock struct {
 	DeadlineUnix int64 // absolute deadline (unix seconds); 0 = no task timeout
 	Final        bool  // coordinator-driven FINAL planner round (task ending now)
+	// StartUnix 是任务首次运行的起点（unix 秒）；与 DeadlineUnix 一起算出「进度百分比」。
+	// 0 = 未知（无超时任务或尚未盖章）——此时不注入百分比，只注入绝对剩余时间。
+	StartUnix int64
 }
 
 type taskClockKey struct{}

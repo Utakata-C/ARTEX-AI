@@ -14,6 +14,7 @@ import (
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
 	"github.com/jaykwok/artex/agent"
+	"github.com/jaykwok/artex/config"
 	"github.com/jaykwok/artex/db"
 	"github.com/jaykwok/artex/internal/einoruntime/checkpoint"
 	einomodel "github.com/jaykwok/artex/internal/einoruntime/model"
@@ -556,6 +557,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	wk.SetWebSearch(s.webSearchFor("worker"))
 	wk.SetConstraintInject(s.constraintInjectWorker)
 	wk.SetMultiTargetResolver(s.taskMultiTarget) // 多目标任务:意图留在所属目标内,禁止跨目标
+	wk.SetSkillRoot(config.SkillDir())           // chainskel L4 原文指引要用绝对路径(worker 的 runDir 下没有 skills/)
 
 	pl := agent.NewPlanner(plannerRuntime, s.m.dir, plannerRuntime.CompactionWindow(), s.agentMaxTurns("planner"))
 	pl.SetHooks(s.agentHooks)

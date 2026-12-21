@@ -11,6 +11,7 @@ import (
 
 	"github.com/cloudwego/eino/adk"
 	einotool "github.com/cloudwego/eino/components/tool"
+	"github.com/jaykwok/artex/agent/chainskel"
 	"github.com/jaykwok/artex/db"
 	einotools "github.com/jaykwok/artex/internal/einoruntime/tools"
 )
@@ -554,6 +555,11 @@ func (t *ToolSet) graphOverviewData(ctx context.Context) map[string]any {
 		if len(more) > 0 {
 			out["cold_digests_more"] = more // 被截断的更旧 digest 的 id；用 expand_digest(id) 展开
 		}
+	}
+	// cold-digest §6.2: 按资产收敛方向的冷区目录 [{asset, asset_id?, digest_ids}]——
+	// 展开某资产条目用 expand_index(asset_id)。
+	if cidx := t.coldIndexOverview(); len(cidx) > 0 {
+		out["cold_index"] = cidx
 	}
 	// the original task (root) so the planner always has it, not just the
 	// decomposed goals.
@@ -1118,6 +1124,76 @@ type intentItem struct {
 	AssetIDs  []json.RawMessage `json:"asset_ids"`
 	ParentIDs []json.RawMessage `json:"parent_ids"`
 	Priority  int               `json:"priority"`
+	// ChainTags 是 L3 反问骨架的路由标签:取值 ∈ chainskel.Categories,至多 2 个。
+	ChainTags []string `json:"chain_tags"`
+}
+
+// assetValue 返回资产最可人类定位的标识(URL 带方法 / 域名:端口 / IP:端口 / 名称)。
+func assetValue(a *db.Asset) string {
+	switch {
+	case a.URL != "":
+		if a.Method != "" {
+			return a.Method + " " + a.URL // 接口：带上 HTTP 方法
+		}
+		return a.URL
+	case a.Domain != "":
+		if a.Port != nil {
+			return fmt.Sprintf("%s:%d", a.Domain, *a.Port)
+		}
+		return a.Domain
+	case a.IP != "":
+		if a.Port != nil {
+			return fmt.Sprintf("%s:%d", a.IP, *a.Port)
+		}
+		return a.IP
+	case a.AppName != "":
+		return a.AppName
+	case a.ServiceName != "":
+		return a.ServiceName
+	}
+	return ""
+}
+
+// compactIntentAssets 把资产记录精简成「worker 定位目标所需」的最小字段集。
+//
+// 为什么不直接注入完整资产 JSON：完整记录有几十个字段（technologies / open_ports /
+// bound_domains / icp / app_description / favicon / content_length / ...），
+// 对一个"打哪个 URL、哪个端口"的意图来说绝大多数无关。实测 5 个资产全量约 1800 tok，
+// 精简后约 250 tok。worker 需要更细的字段时可以用 list_assets(id=…) 按需取。
+func compactIntentAssets(assets []*db.Asset) []map[string]any {
+	out := make([]map[string]any, 0, len(assets))
+	for _, a := range assets {
+		if a == nil {
+			continue
+		}
+		m := map[string]any{"id": a.ID, "type": a.Type}
+		if v := assetValue(a); v != "" {
+			m["target"] = v
+		}
+		if a.Method != "" {
+			m["method"] = a.Method
+		}
+		if a.Port != nil {
+			m["port"] = *a.Port
+		}
+		if a.ServiceName != "" {
+			m["service"] = a.ServiceName
+		}
+		// 技术栈必须保留：它直接决定该用哪种打法（shiro→反序列化、php→文件包含、
+		// nginx→路径解析漏洞）。砍掉会让 worker 看不到"这个站是什么"，只能先去查，
+		// 反而多一轮往返。只保留技术名，不带宽度的完整记录。
+		if len(a.Technologies) > 0 {
+			m["technologies"] = a.Technologies
+		}
+		if a.StatusCode != nil {
+			m["status_code"] = *a.StatusCode
+		}
+		if a.PageTitle != "" {
+			m["title"] = a.PageTitle
+		}
+		out = append(out, m)
+	}
+	return out
 }
 
 // addOneIntent 创建一条意图节点并连上游血缘，返回 id。
@@ -1180,6 +1256,15 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	if len(anchors) > 0 {
 		payload["asset_ids"] = anchors
 	}
+	// chain_tags(L3 反问骨架路由标签):取值 ∈ chainskel.Categories,至多 2 个。
+	// 非法值直接拒绝(规划者的笔误要当场可见,不能静默吞掉——骨架注入靠它路由)。
+	tags := chainskel.NormalizeChainTags(it.ChainTags)
+	if err := chainskel.ValidateChainTags(tags); err != nil {
+		return 0, err
+	}
+	if len(tags) > 0 {
+		payload["chain_tags"] = tags
+	}
 	id, err := t.ts.AddIntent(payload, priority, anchors, "planner")
 	if err != nil {
 		return 0, err
@@ -1204,12 +1289,13 @@ func (t *ToolSet) addIntent() einotool.BaseTool {
 	return t.writeExpTool("add_intent", "生成【探索方向】写入 frontier，并连入探索链路。意图是开放的探索方向，不是固定类型——用 summary 一句话自由描述要探索/验证/利用什么。\n"+
 		"★优先批量：一轮筛出的多个新方向放进 intents 数组一次提交（比逐条调用省往返）。返回 ids 数组，与 intents 等长同序（失败项 id=0，详情见 errors）。单条则省略 intents 直接给顶层 summary。",
 		obj(map[string]any{
-			"intents":    map[string]any{"type": "array", "description": "【优先用这个】要新增的探索方向数组，按顺序处理。每个元素字段同下方顶层字段（summary/asset_ids/parent_ids/priority）。返回 ids 与本数组等长、同序。", "items": map[string]any{"type": "object"}},
+			"intents":    map[string]any{"type": "array", "description": "【优先用这个】要新增的探索方向数组，按顺序处理。每个元素字段同下方顶层字段（summary/asset_ids/parent_ids/priority/chain_tags）。返回 ids 与本数组等长、同序。", "items": map[string]any{"type": "object"}},
 			"summary":    str("[单条] 一句话描述这个探索方向：做什么+为什么。已写清方向即可，不依赖资产 id。"),
 			"target":     str("【多目标任务必填】本意图归属的目标（必须原样等于任务目标清单里的某一项）。多目标模式下各目标彼此独立、来自不同企业：意图只能服务一个目标，asset_ids 的资产也必须都属于该目标；跨目标的组合链会被拒绝。"),
 			"asset_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "本方向要测试/攻击的【目标资产 id】（**尽量传**，0/1/多个；是 list_assets 返回的资产 id，不是探索节点 id）：这条探索方向针对哪些资产（站点/接口/参数/主机等）。只要方向围绕某些具体资产就务必传上——它是「这条探索打哪些目标」的结构化标记，用于覆盖去重、把意图连入资产链路。仅当纯全局侦察、确实没有具体目标资产时才留空。"},
 			"parent_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "上游锚点 id（可选，0/1/多个）：本方向由哪些【已确认的事实(fact)/发现(finding)】综合得出。**只能填已存在的 fact/finding 节点 id,不能填意图/目标/提示**——意图必须锚在已确认知识上,发现驱动而非凭空规划。多个事实共同产生一个新意图就传多个;顶层全新侦察方向请留空（会自动挂到任务起点 origin fact）。"},
 			"priority":   intp("优先级 0-10，默认5"),
+			"chain_tags": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "攻击面链标签（可选，1-2 个，取值仅限 web/ad/app/priv/pwn/recon/rev/pivot/meta）：按该方向的主要攻击面打标，引擎据此给执行 worker 注入对应场景的反问决策骨架（场景→判据→转向）。拿不准按关键词选（sql/注入→web、域/kerberos→ad、提权→priv、隧道/代理/横向→pivot、逆向/脱壳→rev、堆/栈/ctf→pwn、侦察/指纹→recon、apk/frida/小程序→app）；实在拿不准留空，引擎按 summary 关键词自动匹配。"},
 		}),
 		func(_ context.Context, in json.RawMessage) (string, error) {
 			var a struct {
@@ -2604,13 +2690,21 @@ func (t *ToolSet) listWorkerTraces() einotool.BaseTool {
 }
 
 // PlannerTools is the read + intent-generation + goal-judgement tool set.
+// coverageNoteFieldDoc 是 graph_overview coverage 字段说明的 planner 代码固定尾
+// (INNA tools.go 同名常量):告诉规划者 coverage 是下限参考、怎么增补范围,防止
+// 把 coverage.pct 当唯一达成判据、或据偏低数值误判"已测完/没测完"。
+const coverageNoteFieldDoc = "\n\n**coverage 字段说明**：coverage 是资产测试覆盖度（包括接口等各种相关资产），粗略估计、仅供参考：包含当前任务与直接关联任务的 scope、事实锚点；关联 scope 只读。容器型资产/大量枚举会让它偏低，**它是下限参考，不能单独作为达成/未达成的唯一依据**，勿据此认为已测完；可用 add_task_scope 增补本任务范围、list_untested_assets 看未测资产【通常不调用 list_untested_assets，按照任务推进即可】。coverage.scope 是本任务授权边界；自动纳入只收归属置信度 ≥70% 的资产，低置信资产只登记为线索。"
+
 func (t *ToolSet) PlannerTools() []einotool.BaseTool {
 	return []einotool.BaseTool{
 		t.graphOverview(), t.listFindings(), t.listFacts(), t.nodeDetail(),
-		// cold-digest §6.1: restore folded cold nodes (digest body → members → detail).
-		t.expandDigest(),
+		// cold-digest §6.1/§6.2: restore folded cold nodes (digest body → members → detail)
+		// and drill a single asset's digests (cold_index directory).
+		t.expandDigest(), t.expandIndex(),
 		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.listGoals(), t.setTargetsTool(), t.closeTargetTool(), t.addIntent(), t.proveGoal(), t.goalMet(),
 		t.killWorkTool(), t.steerWorkTool(),
+		// confirm_fact：复核坐实后把 inferred 事实（系统自动降级的阴性结论）升级为 confirmed。
+		t.confirmFact(),
 		// report_finding：规划态势研判时若自身已确证漏洞，可直接登记（与 worker 同工具）。
 		t.addFinding(),
 		// list_companies：查看企业列表 + scope + 资产数（拿 company_id / 理解归属范围）。

@@ -605,7 +605,7 @@ func (t *ToolSet) WorkerTools() []einotool.BaseTool {
 func (t *ToolSet) MainAgentTools() []einotool.BaseTool {
 	return []einotool.BaseTool{
 		t.graphOverview(), t.listFindings(), t.listFacts(), t.nodeDetail(),
-		t.expandDigest(), // cold-digest §6.1
+		t.expandDigest(), t.expandIndex(), // cold-digest §6.1/§6.2
 		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.addHint(), t.addIntent(),
 		// steer_work：人可对某条正在运行的意图(work)实时注入纠偏指令（不打断、不丢进展）。
 		t.steerWorkTool(),
