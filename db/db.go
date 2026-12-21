@@ -291,12 +291,65 @@ ON CONFLICT (name) DO NOTHING`,
 // builtinSkillVisibility maps a shipped skill's directory name → the built-in
 // agent keys that should see it by default. The skill FILES themselves live on the
 // filesystem (SkillDir, loaded at runtime); DB only carries this visibility
-// binding. Skills omitted here (e.g. stealthcdp, scopesentry) ship invisible by
-// default — the user turns them on per-agent when needed. scopesentry additionally
-// declares `mcps: ScopeSentry`, which only takes effect once it's made visible and
-// that MCP is enabled/configured.
+// binding. Skills omitted here (e.g. stealthcdp) ship invisible by default — the
+// user turns them on per-agent when needed.
+//
+// 绑定原则（按技能类型分配，正文按需加载、目录只占少量提示词）：
+//   - worker / pentest：全部攻击方法论与场景技能（worker 领意图执行、pentest 一人走全链）；
+//   - planner：只给方向决策类（威胁建模、攻击面侦察）；
+//   - retester：只给复测反证判据（pentest-verification）；
+//   - auto：平台集成类（scopesentry 管理 ScopeSentry 平台，auto 是平台操作 agent）；
+//   - goals / mainagent：一次性拆解与人机接口，不挂技能。
+//
+// 注意：retester 行由 server 启动时的 seedFindingRetester 创建（晚于本 seed），
+// 全新数据目录首启时 retester 绑定会静默落空（INSERT..SELECT 0 行），二次启动补上。
 var builtinSkillVisibility = map[string][]string{
-	"api-recon": {"auto", "pentest", "worker"},
+	// —— 侦察与方法论基线 ——
+	"api-recon":                {"auto", "pentest", "worker"},
+	"attack-surface-recon":     {"planner", "pentest", "worker"},
+	"threat-modeling":          {"planner", "pentest", "worker"},
+	"web-attack-methods":       {"pentest", "worker"},
+	"api-security-testing":     {"pentest", "worker"},
+	"vuln-hunting":             {"pentest", "worker"},
+	"pentest-verification":     {"retester", "pentest", "worker"},
+	"pentest-output-standards": {"pentest", "worker"},
+	"redteam-ops":              {"pentest", "worker"},
+	"redteam-opsec":            {"pentest", "worker"},
+
+	// —— chains 思维链骨架（按意图类别激活的场景方法论）——
+	"chains-recon": {"pentest", "worker"},
+	"chains-web":   {"pentest", "worker"},
+	"chains-app":   {"pentest", "worker"},
+	"chains-ad":    {"pentest", "worker"},
+	"chains-priv":  {"pentest", "worker"},
+	"chains-pivot": {"pentest", "worker"},
+	"chains-pwn":   {"pentest", "worker"},
+	"chains-rev":   {"pentest", "worker"},
+	"chains-meta":  {"pentest", "worker"},
+
+	// —— 场景专项 ——
+	"active-directory-attack":  {"pentest", "worker"},
+	"cloud-attack-methods":     {"pentest", "worker"},
+	"ai-llm-app-attack":        {"pentest", "worker"},
+	"apk-reverse":              {"pentest", "worker"},
+	"binary-mobile-reversing":  {"pentest", "worker"},
+	"mini-program":             {"pentest", "worker"},
+	"wireless-hardware-attack": {"pentest", "worker"},
+	"onchain-analysis":         {"pentest", "worker"},
+	"smart-contract-audit":     {"pentest", "worker"},
+	"component-vuln-intel":     {"pentest", "worker"},
+	"zero-day-research":        {"pentest", "worker"},
+
+	// —— 源码 / SRC ——
+	"src-hunting":         {"pentest", "worker"},
+	"src-acceptance":      {"pentest", "worker"},
+	"source-code-hunting": {"pentest", "worker"},
+
+	// —— 工具类 ——
+	"playwright-cli": {"pentest", "worker"},
+
+	// —— 平台集成 ——
+	"scopesentry": {"auto"},
 }
 
 // seedBuiltinSkillVisibility binds the shipped built-in skills to their default
